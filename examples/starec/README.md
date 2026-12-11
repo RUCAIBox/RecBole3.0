@@ -1,5 +1,7 @@
 # STARec Reproduction Example
 
+> See [`docs/models/agent/starec.md`](../../docs/models/agent/starec.md) for the STARec model overview, configuration reference, and single-command quick runs.
+
 This directory contains bash recipes for reproducing the STARec training and
 evaluation flow with RecBole3.0, LlamaFactory, VeRL, and a vLLM-compatible
 serving endpoint.
