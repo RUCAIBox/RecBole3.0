@@ -7,13 +7,28 @@ model:
   # Values may be integer SID lists or CARE textual SID token lists.
   sid_file: ""
 
-  # Qwen2/Qwen2.5 backbone.
-  base_model: "path/to/Qwen/qwen0.5B"
+  # Backbone choice: "qwen2" (pretrained Qwen2/Qwen2.5) or "tiger" (T5 encoder-decoder).
+  backbone: qwen2
+
+  # Qwen2/Qwen2.5 backbone settings (used when backbone=qwen2).
+  base_model: "Qwen/Qwen2.5-0.5B"
   model_max_length: 2048
   torch_dtype: float32
   attn_implementation: null
   trust_remote_code: false
   low_cpu_mem_usage: true
+
+  # TIGER T5 encoder-decoder backbone settings (used when backbone=tiger).
+  n_user_tokens: 1
+  num_layers: 4
+  num_decoder_layers: 4
+  d_model: 128
+  d_ff: 1024
+  num_heads: 6
+  d_kv: 64
+  dropout_rate: 0.1
+  activation_function: relu
+  feed_forward_proj: relu
 
   # RecBole sequential input format (CARE-style compact history).
   history_max_length: 20
@@ -53,6 +68,7 @@ trainer:
   warmup_ratio: 0.0
   lr_scheduler_type: cosine
   logging_steps: 10
+  max_grad_norm: 1.0
   save_and_eval_strategy: epoch
   save_and_eval_steps: 1000
   load_best_model_at_end: true

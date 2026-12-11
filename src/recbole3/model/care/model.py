@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -8,15 +9,52 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from transformers import Qwen2ForCausalLM, BeamSearchScorer  # noqa: F401
-from transformers.models.qwen2.modeling_qwen2 import *  # noqa: F401,F403
-from transformers.models.qwen2.modeling_qwen2 import _CONFIG_FOR_DOC  # noqa: F401
-from transformers.generation.utils import *  # noqa: F401,F403
-from transformers.generation.utils import _split_model_inputs
+from transformers import (
+    GenerationConfig,
+    LogitsProcessorList,
+    Qwen2Config,
+    Qwen2ForCausalLM,
+    StoppingCriteriaList,
+)
+from transformers.cache_utils import Cache, DynamicCache, StaticCache
+from transformers.generation.beam_search import BeamScorer, BeamSearchScorer
+from transformers.generation.utils import (
+    ALL_CACHE_NAMES,
+    GenerateBeamDecoderOnlyOutput,
+)
+from transformers.modeling_attn_mask_utils import AttentionMaskConverter
+from transformers.modeling_outputs import BaseModelOutputWithPast, ModelOutput
+from transformers.models.qwen2.modeling_qwen2 import (
+    Qwen2DecoderLayer,
+    Qwen2PreTrainedModel,
+    Qwen2RMSNorm,
+    Qwen2RotaryEmbedding,
+)
+
+try:
+    from transformers.generation.utils import _split_model_inputs, stack_model_outputs
+except ImportError:  # pragma: no cover - removed in transformers >= 4.55
+    _split_model_inputs = None  # type: ignore[assignment]
+    stack_model_outputs = None  # type: ignore[assignment]
+
+try:
+    from transformers.cache_utils import SlidingWindowCache
+except ImportError:  # pragma: no cover - removed in newer transformers versions
+    SlidingWindowCache = ()  # type: ignore[assignment]
+
+_DECODER_LAYER_PARAMS = frozenset(inspect.signature(Qwen2DecoderLayer.forward).parameters)
 
 from recbole3.model.base import BaseCollator, BaseRetrievalModel
 from recbole3.model.care.config import CAREConfig
-from recbole3.model.care.data import CAREEvalCollator, CAREModelDataset, CARETokenCodec, CARETrainCollator
+from recbole3.model.care.data import (
+    CAREEvalCollator,
+    CAREModelDataset,
+    CARETigerEvalCollator,
+    CARETigerTrainCollator,
+    CARETokenCodec,
+    CARETrainCollator,
+)
+from recbole3.model.sequential import HISTORY_ITEM_IDS
 
 
 @dataclass
@@ -123,20 +161,27 @@ class Qwen2Model_AdaptiveAttn_Custom(Qwen2PreTrainedModel):
                     position_embeddings,
                 )
             else:
-                layer_outputs = decoder_layer(
-                    hidden_states,
-                    attention_mask=causal_mask,
-                    position_ids=position_ids,
-                    past_key_value=past_key_values,
-                    output_attentions=output_attentions,
-                    use_cache=use_cache,
-                    cache_position=cache_position,
-                    position_embeddings=position_embeddings,
+                layer_kwargs: dict[str, Any] = {
+                    "attention_mask": causal_mask,
+                    "position_ids": position_ids,
+                    "use_cache": use_cache,
+                    "cache_position": cache_position,
+                    "position_embeddings": position_embeddings,
                     **flash_attn_kwargs,
-                )
-            hidden_states = layer_outputs[0]
-            if output_attentions:
-                all_self_attns += (layer_outputs[1],)
+                }
+                if "past_key_values" in _DECODER_LAYER_PARAMS:
+                    layer_kwargs["past_key_values"] = past_key_values
+                else:
+                    layer_kwargs["past_key_value"] = past_key_values
+                if "output_attentions" in _DECODER_LAYER_PARAMS:
+                    layer_kwargs["output_attentions"] = output_attentions
+                layer_outputs = decoder_layer(hidden_states, **layer_kwargs)
+            if isinstance(layer_outputs, tuple):
+                hidden_states = layer_outputs[0]
+                if output_attentions and len(layer_outputs) > 1:
+                    all_self_attns += (layer_outputs[1],)
+            else:
+                hidden_states = layer_outputs
 
         hidden_states = self.norm(hidden_states)
         if output_hidden_states:
@@ -255,86 +300,73 @@ class Qwen2Model_AdaptiveAttn_Custom(Qwen2PreTrainedModel):
             stage_lens = [q + 1 for q in query_list]
             total_reason_tokens = sum(stage_lens)
             total_len = input_len + total_reason_tokens
-            min_val = torch.finfo(dtype).min
-            mask = torch.full((batch_size, 1, total_len, total_len), fill_value=min_val, dtype=dtype, device=device)
-
-            base_causal = torch.tril(torch.ones(input_len, input_len, device=device, dtype=torch.bool))
-            mask[:, :, :input_len, :input_len] = torch.where(
-                base_causal,
-                torch.zeros_like(mask[:, :, :input_len, :input_len]),
-                mask[:, :, :input_len, :input_len],
-            )
-            reasoning_start = input_len
-            cur_ptr = input_len
-            for k in range(generation_code_idx_start_from_1):
-                n_query = query_list[k]
-                start = cur_ptr
-                end = start + n_query + 1
-                q_start = start
-                q_end = start + n_query
-                for row in range(batch_size):
-                    visible_cols = self._visible_prompt_columns(
-                        attention_mask=attention_mask,
-                        row=row,
-                        input_len=input_len,
-                        len_identifier=len_identifier,
-                        stage_idx=k,
-                        progressive=bool(progressive_list[k]),
-                        device=device,
-                    )
-                    mask[row:row + 1, :, q_start:q_end, visible_cols] = 0
-                if q_start > reasoning_start:
-                    mask[:, :, q_start:q_end, reasoning_start:q_start] = 0
-                local_q_causal = torch.tril(torch.ones(n_query, n_query, device=device, dtype=torch.bool))
-                mask[:, :, q_start:q_end, q_start:q_end] = torch.where(
-                    local_q_causal,
-                    torch.zeros_like(mask[:, :, q_start:q_end, q_start:q_end]),
-                    mask[:, :, q_start:q_end, q_start:q_end],
-                )
-                gold_pos = end - 1
-                mask[:, :, gold_pos, :gold_pos] = 0
-                cur_ptr = end
         else:
             stage_idx = generation_code_idx_start_from_1 - 1
             total_len = input_len + sum(q + 1 for q in query_list[:stage_idx]) + query_list[stage_idx]
-            min_val = torch.finfo(dtype).min
-            mask = torch.full((batch_size, 1, total_len, total_len), fill_value=min_val, dtype=dtype, device=device)
 
-            base_causal = torch.tril(torch.ones(input_len, input_len, device=device, dtype=torch.bool))
-            mask[:, :, :input_len, :input_len] = torch.where(
-                base_causal,
-                torch.zeros_like(mask[:, :, :input_len, :input_len]),
-                mask[:, :, :input_len, :input_len],
-            )
-            reasoning_start = input_len
-            for k in range(generation_code_idx_start_from_1):
-                start = input_len + sum(q + 1 for q in query_list[:k])
-                n_query = query_list[k]
-                end = start + (n_query + 1)
-                q_start = start
-                q_end = start + n_query
-                for row in range(batch_size):
-                    visible_cols = self._visible_prompt_columns(
-                        attention_mask=attention_mask,
-                        row=row,
-                        input_len=input_len,
-                        len_identifier=len_identifier,
-                        stage_idx=k,
-                        progressive=bool(progressive_list[k]),
-                        device=device,
-                    )
-                    mask[row:row + 1, :, q_start:q_end, visible_cols] = 0
+        min_val = torch.finfo(dtype).min
+        zero_val = torch.zeros((), dtype=dtype, device=device)
+        mask = torch.full((batch_size, 1, total_len, total_len), fill_value=min_val, dtype=dtype, device=device)
+
+        base_causal = torch.tril(torch.ones(input_len, input_len, device=device, dtype=torch.bool))
+        mask[:, :, :input_len, :input_len] = torch.where(
+            base_causal,
+            zero_val,
+            mask[:, :, :input_len, :input_len],
+        )
+
+        if attention_mask is None:
+            prompt_valid = torch.ones((batch_size, input_len), dtype=torch.bool, device=device)
+        else:
+            prompt_valid = attention_mask[:, :input_len].to(device=device, dtype=torch.bool)
+        if input_len > 0:
+            cum_valid = prompt_valid.long().cumsum(dim=1)
+            total_valid = cum_valid[:, -1:]
+            is_special = prompt_valid & (cum_valid == total_valid)
+            is_history = prompt_valid & ~is_special
+            hist_count = (total_valid - 1).clamp_min(0)
+            usable = (hist_count // int(len_identifier)) * int(len_identifier)
+            skip = hist_count - usable
+            hist_idx = cum_valid - 1
+            in_usable = is_history & (hist_idx >= skip)
+            level_ids = (hist_idx - skip) % int(len_identifier)
+        else:
+            is_special = prompt_valid
+            in_usable = prompt_valid
+            level_ids = torch.zeros((batch_size, 0), dtype=torch.long, device=device)
+
+        reasoning_start = input_len
+        cur_ptr = input_len
+        for k in range(generation_code_idx_start_from_1):
+            n_query = query_list[k]
+            start = cur_ptr
+            end = start + n_query + 1
+            q_start = start
+            q_end = start + n_query
+
+            if n_query > 0:
+                if bool(progressive_list[k]):
+                    stage_visible = is_special | (in_usable & (level_ids < int(k) + 1))
+                else:
+                    stage_visible = prompt_valid
+                mask[:, :, q_start:q_end, :input_len] = torch.where(
+                    stage_visible[:, None, None, :],
+                    zero_val,
+                    mask[:, :, q_start:q_end, :input_len],
+                )
                 if q_start > reasoning_start:
                     mask[:, :, q_start:q_end, reasoning_start:q_start] = 0
                 local_q_causal = torch.tril(torch.ones(n_query, n_query, device=device, dtype=torch.bool))
                 mask[:, :, q_start:q_end, q_start:q_end] = torch.where(
                     local_q_causal,
-                    torch.zeros_like(mask[:, :, q_start:q_end, q_start:q_end]),
+                    zero_val,
                     mask[:, :, q_start:q_end, q_start:q_end],
                 )
-                if k < (generation_code_idx_start_from_1 - 1):
-                    gold_pos = end - 1
-                    mask[:, :, gold_pos, :gold_pos] = 0
+
+            if (not self.test) or (k < generation_code_idx_start_from_1 - 1):
+                gold_pos = end - 1
+                mask[:, :, gold_pos, : gold_pos + 1] = 0
+            cur_ptr = end
         return mask
 
     def _prepare_4d_causal_attention_mask_with_cache_position(
@@ -468,8 +500,7 @@ class CARE(Qwen2ForCausalLM):
             query_vector = self.query_vector(lookup_idx)
             inputs_embeds = torch.cat([inputs_embeds, query_vector], dim=1)
 
-            code_idx_tensor = torch.LongTensor([code_idx]).to(labels.device)
-            gold_code_idx = labels[:, code_idx_tensor]
+            gold_code_idx = labels[:, code_idx : code_idx + 1]
             gold_code_emb = self.model.get_input_embeddings()(gold_code_idx)
             inputs_embeds = torch.cat([inputs_embeds, gold_code_emb], dim=1)
             added_mask = torch.ones(
@@ -487,29 +518,30 @@ class CARE(Qwen2ForCausalLM):
             "progressive_list": self.progressive_list,
         }
 
-        outputs = self.model(
-            input_ids=None,
-            attention_mask=attention_mask,
-            attention_mask_dict=attention_mask_dict,
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-            inputs_embeds=inputs_embeds,
-            use_cache=use_cache,
-            output_attentions=output_attentions,
-            output_hidden_states=output_hidden_states,
-            return_dict=return_dict,
-            cache_position=cache_position,
-        )
+        model_kwargs: dict[str, Any] = {
+            "input_ids": None,
+            "attention_mask": attention_mask,
+            "position_ids": position_ids,
+            "past_key_values": past_key_values,
+            "inputs_embeds": inputs_embeds,
+            "use_cache": use_cache,
+            "output_attentions": output_attentions,
+            "output_hidden_states": output_hidden_states,
+            "return_dict": return_dict,
+            "cache_position": cache_position,
+        }
+        if isinstance(self.model, Qwen2Model_AdaptiveAttn_Custom):
+            model_kwargs["attention_mask_dict"] = attention_mask_dict
+        outputs = self.model(**model_kwargs)
         hidden_states = outputs[0]
-        logits = self.lm_head(hidden_states)
 
         input_len = input_ids.size(1)
         pred_positions = []
         for code_idx in range(self.identifier_len):
             pred_pos = input_len + sum(self.query_list[:code_idx]) + code_idx + self.query_list[code_idx] - 1
             pred_positions.append(pred_pos)
-        pred_positions = torch.tensor(pred_positions, device=logits.device)
-        selected_logits = logits[:, pred_positions, :]
+        pred_positions = torch.tensor(pred_positions, device=hidden_states.device)
+        selected_logits = self.lm_head(hidden_states[:, pred_positions, :])
         targets = labels[:, :-1]
 
         logits_flat = selected_logits.view(-1, self.config.vocab_size)
@@ -612,19 +644,21 @@ class CARE(Qwen2ForCausalLM):
             "progressive_list": self.progressive_list,
         }
 
-        outputs = self.model(
-            input_ids=None,
-            attention_mask=attention_mask,
-            attention_mask_dict=attention_mask_dict,
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-            inputs_embeds=inputs_embeds,
-            use_cache=use_cache,
-            output_attentions=output_attentions,
-            output_hidden_states=output_hidden_states,
-            return_dict=return_dict,
-            cache_position=cache_position,
-        )
+        model_kwargs: dict[str, Any] = {
+            "input_ids": None,
+            "attention_mask": attention_mask,
+            "position_ids": position_ids,
+            "past_key_values": past_key_values,
+            "inputs_embeds": inputs_embeds,
+            "use_cache": use_cache,
+            "output_attentions": output_attentions,
+            "output_hidden_states": output_hidden_states,
+            "return_dict": return_dict,
+            "cache_position": cache_position,
+        }
+        if isinstance(self.model, Qwen2Model_AdaptiveAttn_Custom):
+            model_kwargs["attention_mask_dict"] = attention_mask_dict
+        outputs = self.model(**model_kwargs)
         hidden_states = outputs[0]
         reason_states = hidden_states[:, -1:, :]
         logits = self.lm_head(reason_states)
@@ -652,6 +686,13 @@ class CARE(Qwen2ForCausalLM):
         synced_gpus: bool = False,
         **model_kwargs,
     ):
+        if isinstance(beam_scorer, LogitsProcessorList):
+            synced_gpus = bool(generation_config) if isinstance(generation_config, bool) else synced_gpus
+            generation_config = stopping_criteria  # type: ignore[assignment]
+            stopping_criteria = logits_processor  # type: ignore[assignment]
+            logits_processor = beam_scorer
+            beam_scorer = None
+
         generation_config = generation_config if generation_config is not None else self.generation_config
         logits_processor = logits_processor if logits_processor is not None else LogitsProcessorList()
         stopping_criteria = stopping_criteria if stopping_criteria is not None else StoppingCriteriaList()
@@ -672,8 +713,14 @@ class CARE(Qwen2ForCausalLM):
                 max_length=getattr(generation_config, "max_length", None),
             )
 
-        pad_token_id = generation_config._pad_token_tensor
-        eos_token_id = generation_config._eos_token_tensor
+        pad_token_id = getattr(generation_config, "_pad_token_tensor", None)
+        if pad_token_id is None and generation_config.pad_token_id is not None:
+            pad_token_id = torch.tensor(generation_config.pad_token_id, dtype=torch.long, device=input_ids.device)
+        eos_token_id = getattr(generation_config, "_eos_token_tensor", None)
+        if eos_token_id is None and generation_config.eos_token_id is not None:
+            eos_raw = generation_config.eos_token_id
+            eos_list = [eos_raw] if isinstance(eos_raw, int) else list(eos_raw)
+            eos_token_id = torch.tensor(eos_list, dtype=torch.long, device=input_ids.device)
         output_attentions = generation_config.output_attentions
         output_hidden_states = generation_config.output_hidden_states
         output_scores = generation_config.output_scores
@@ -685,7 +732,10 @@ class CARE(Qwen2ForCausalLM):
         batch_size = len(beam_scorer._beam_hyps)
         num_beams = beam_scorer.num_beams
         batch_beam_size, cur_len = input_ids.shape
-        model_kwargs = self._get_initial_cache_position(input_ids, model_kwargs)
+        if len(inspect.signature(self._get_initial_cache_position).parameters) >= 3:
+            model_kwargs = self._get_initial_cache_position(input_ids.shape[1], input_ids.device, model_kwargs)
+        else:
+            model_kwargs = self._get_initial_cache_position(input_ids, model_kwargs)
 
         if num_beams * batch_size != batch_beam_size:
             raise ValueError(
@@ -714,6 +764,8 @@ class CARE(Qwen2ForCausalLM):
             model_inputs.update({"output_hidden_states": output_hidden_states} if output_hidden_states else {})
 
             if sequential:
+                if _split_model_inputs is None or stack_model_outputs is None:
+                    raise NotImplementedError("low_memory sequential beam search is unavailable in this transformers version.")
                 inputs_per_sub_batches = _split_model_inputs(
                     model_inputs,
                     split_size=batch_size,
@@ -796,7 +848,13 @@ class CARE(Qwen2ForCausalLM):
             del outputs
 
             if model_kwargs.get("past_key_values", None) is not None:
-                model_kwargs["past_key_values"] = self._temporary_reorder_cache(model_kwargs["past_key_values"], beam_idx)
+                pkv = model_kwargs["past_key_values"]
+                if hasattr(pkv, "reorder_cache"):
+                    pkv.reorder_cache(beam_idx)
+                elif hasattr(pkv, "batch_select_indices"):
+                    pkv.batch_select_indices(beam_idx)
+                else:
+                    model_kwargs["past_key_values"] = self._temporary_reorder_cache(pkv, beam_idx)
             if return_dict_in_generate and output_scores:
                 beam_indices = tuple((beam_indices[beam_idx[i]] + (beam_idx[i],) for i in range(len(beam_indices))))
 
@@ -841,7 +899,7 @@ class CARE(Qwen2ForCausalLM):
         **kwargs,
     ):
         model_inputs = {}
-        if self._supports_cache_class:
+        if getattr(self, "_supports_cache_class", True):
             model_inputs["cache_position"] = cache_position
         elif cache_position is None:
             raise NotImplementedError
@@ -964,12 +1022,12 @@ class Trie(object):
 
 
 def prefix_allowed_tokens_fn(candidate_trie, tokenizer, special_token_for_answer="|start_of_answer|"):
-    sep = tokenizer(special_token_for_answer)["input_ids"]
+    sep = tokenizer(special_token_for_answer, add_special_tokens=False)["input_ids"]
     bos = [1]
 
     def prefix_allowed_tokens(batch_id, sentence):
         sentence_ = bos
-        for i in range(len(sentence), -1, -1):
+        for i in range(len(sentence), len(sep) - 1, -1):
             if sentence[i - len(sep):i].tolist() == sep:
                 sentence_ = bos if i == len(sentence) else [1] + sentence[i:].tolist()
                 break
@@ -1000,8 +1058,272 @@ def get_topk_results(predictions, scores, k, all_items=None, special_token_for_a
     return batch_pred
 
 
+class CARETiger(nn.Module):
+    """CARE progressive history encoding & query-anchored reasoning on TIGER's T5 encoder-decoder backbone."""
+
+    def __init__(
+        self,
+        t5_config: Any,
+        *,
+        query_list: Sequence[int],
+        progressive_list: Sequence[bool],
+        progressive_attn: bool = True,
+        query_div_scale: float = 0.3,
+        identifier_len: int = 4,
+    ) -> None:
+        super().__init__()
+        from transformers import T5ForConditionalGeneration
+
+        self.t5 = T5ForConditionalGeneration(config=t5_config)
+        self.identifier_len = int(identifier_len)
+        self.query_list = [int(q) for q in query_list]
+        self.progressive_list = [bool(p) for p in progressive_list]
+        self.progressive_attn = bool(progressive_attn)
+        self.query_div_scale = float(query_div_scale)
+        self.n_query = sum(self.query_list)
+
+        if self.n_query > 0:
+            self.query_vector = nn.Embedding(self.n_query, int(t5_config.d_model))
+            nn.init.normal_(self.query_vector.weight, mean=0.0, std=float(getattr(t5_config, "initializer_factor", 1.0)))
+        else:
+            zeros = torch.zeros(1, int(t5_config.d_model))
+            self.query_vector = nn.Embedding.from_pretrained(zeros, freeze=True)
+
+    def _build_stage_encoder_masks(self, attention_mask: torch.Tensor) -> list[torch.Tensor]:
+        """Build per-stage encoder visibility masks (B, S_enc) for T5 cross-attention.
+
+        Encoder input layout matches TIGER:
+            [user_token, hist_0_c0, ..., hist_{m-1}_c{D-1}, eos_token, pad, ...]
+        For stage k (0 <= k < identifier_len):
+        - If progressive_attn and progressive_list[k]: query tokens attend to user_token,
+          eos_token, and historical item codes with level < k + 1.
+        - Otherwise: query tokens attend to all valid encoder tokens.
+        """
+        valid = attention_mask.to(dtype=torch.bool)
+        if not self.progressive_attn:
+            full = valid.to(dtype=torch.long)
+            return [full for _ in range(self.identifier_len)]
+
+        cum_valid = valid.long().cumsum(dim=1)
+        total_valid = cum_valid[:, -1:]
+        is_user = valid & (cum_valid == 1)
+        is_eos = valid & (cum_valid == total_valid)
+        is_history = valid & ~is_user & ~is_eos
+        hist_count = (total_valid - 2).clamp_min(0)
+        usable = (hist_count // self.identifier_len) * self.identifier_len
+        skip = hist_count - usable
+        hist_idx = cum_valid - 2
+        in_usable = is_history & (hist_idx >= skip)
+        level_ids = (hist_idx - skip) % self.identifier_len
+
+        full = valid.to(dtype=torch.long)
+        masks: list[torch.Tensor] = []
+        for stage_idx in range(self.identifier_len):
+            if self.progressive_list[stage_idx]:
+                visible = is_user | is_eos | (in_usable & (level_ids < stage_idx + 1))
+                masks.append(visible.to(dtype=torch.long))
+            else:
+                masks.append(full)
+        return masks
+
+    def _project_hidden_to_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if getattr(self.t5.config, "tie_word_embeddings", True):
+            hidden_states = hidden_states * (self.t5.model_dim**-0.5)
+        return self.t5.lm_head(hidden_states)
+
+    def _diversity_loss(self) -> torch.Tensor | float:
+        if self.n_query <= 0 or self.query_div_scale == 0.0:
+            return 0.0
+        qv = F.normalize(self.query_vector.weight, dim=1)
+        sim_matrix = torch.matmul(qv, qv.T)
+        eye = torch.eye(sim_matrix.size(0), device=qv.device, dtype=torch.bool)
+        sim_matrix = sim_matrix.masked_fill(eye, 0.0)
+        return self.query_div_scale * sim_matrix.mean()
+
+    def forward_training(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: torch.Tensor,
+        labels: torch.LongTensor,
+    ) -> CausalLMOutputWithPast:
+        batch_size, enc_len = input_ids.shape
+        device = input_ids.device
+        enc_out = self.t5.encoder(input_ids=input_ids, attention_mask=attention_mask, return_dict=True)
+        encoder_hidden_states = enc_out.last_hidden_state
+
+        full_enc_mask = attention_mask.to(dtype=torch.long)
+        stage_masks = self._build_stage_encoder_masks(attention_mask)
+        shared_embed = self.t5.get_input_embeddings()
+        bos_token_id = int(self.t5.config.decoder_start_token_id)
+        bos_ids = torch.full((batch_size, 1), bos_token_id, dtype=torch.long, device=device)
+
+        dec_embed_parts: list[torch.Tensor] = []
+        dec_mask_parts: list[torch.Tensor] = []
+        pred_positions: list[int] = []
+        cur_len = 0
+        query_offset = 0
+
+        for code_idx in range(self.identifier_len):
+            prev_ids = bos_ids if code_idx == 0 else labels[:, code_idx - 1 : code_idx]
+            dec_embed_parts.append(shared_embed(prev_ids))
+            dec_mask_parts.append(full_enc_mask.unsqueeze(1))
+            cur_len += 1
+
+            n_query = self.query_list[code_idx]
+            if n_query > 0:
+                q_idx = torch.arange(query_offset, query_offset + n_query, device=device, dtype=torch.long)
+                q_emb = self.query_vector(q_idx).unsqueeze(0).expand(batch_size, -1, -1)
+                dec_embed_parts.append(q_emb)
+                dec_mask_parts.append(stage_masks[code_idx].unsqueeze(1).expand(batch_size, n_query, enc_len))
+                cur_len += n_query
+                query_offset += n_query
+
+            pred_positions.append(cur_len - 1)
+
+        dec_embeds = torch.cat(dec_embed_parts, dim=1)
+        dec_enc_mask = torch.cat(dec_mask_parts, dim=1)
+        dec_out = self.t5.decoder(
+            inputs_embeds=dec_embeds,
+            encoder_hidden_states=encoder_hidden_states,
+            encoder_attention_mask=dec_enc_mask,
+            use_cache=False,
+            return_dict=True,
+        )
+        pos_tensor = torch.tensor(pred_positions, dtype=torch.long, device=device)
+        selected_hidden = dec_out.last_hidden_state[:, pos_tensor, :]
+        selected_logits = self._project_hidden_to_logits(selected_hidden)
+
+        vocab_size = int(self.t5.config.vocab_size)
+        ce_loss = F.cross_entropy(
+            selected_logits.float().reshape(-1, vocab_size),
+            labels[:, : self.identifier_len].reshape(-1).to(device=device),
+            reduction="mean",
+        )
+        loss = ce_loss + self._diversity_loss()
+        return CausalLMOutputWithPast(loss=loss, logits=selected_logits)
+
+    @staticmethod
+    def _reorder_past_key_values(past_key_values: Any, beam_idx: torch.Tensor) -> Any:
+        if past_key_values is None:
+            return None
+        if hasattr(past_key_values, "reorder_cache"):
+            past_key_values.reorder_cache(beam_idx)
+            return past_key_values
+        if hasattr(past_key_values, "batch_select_indices"):
+            past_key_values.batch_select_indices(beam_idx)
+            return past_key_values
+        return tuple(
+            tuple(state.index_select(0, beam_idx.to(state.device)) for state in layer_past)
+            for layer_past in past_key_values
+        )
+
+    @torch.no_grad()
+    def beam_search_generate(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: torch.Tensor,
+        *,
+        num_beams: int,
+        candidate_trie: Trie,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Exact Trie-constrained incremental beam search matching forward_training."""
+        batch_size, enc_len = input_ids.shape
+        device = input_ids.device
+        beam_width = int(num_beams)
+        vocab_size = int(self.t5.config.vocab_size)
+
+        enc_out = self.t5.encoder(input_ids=input_ids, attention_mask=attention_mask, return_dict=True)
+        encoder_hidden_states = enc_out.last_hidden_state.repeat_interleave(beam_width, dim=0)
+        full_enc_mask = attention_mask.to(dtype=torch.long).repeat_interleave(beam_width, dim=0)
+        stage_masks = [m.repeat_interleave(beam_width, dim=0) for m in self._build_stage_encoder_masks(attention_mask)]
+
+        shared_embed = self.t5.get_input_embeddings()
+        bos_token_id = int(self.t5.config.decoder_start_token_id)
+        batch_beam = batch_size * beam_width
+
+        beam_scores = torch.full((batch_size, beam_width), -1e9, dtype=torch.float32, device=device)
+        beam_scores[:, 0] = 0.0
+        beam_scores = beam_scores.reshape(batch_beam)
+
+        prev_ids = torch.full((batch_beam, 1), bos_token_id, dtype=torch.long, device=device)
+        generated = torch.empty((batch_beam, 0), dtype=torch.long, device=device)
+        past_key_values: Any = None
+        query_offset = 0
+        batch_offsets = torch.arange(batch_size, device=device, dtype=torch.long).unsqueeze(1) * beam_width
+
+        for code_idx in range(self.identifier_len):
+            step_embed_parts = [shared_embed(prev_ids)]
+            step_mask_parts = [full_enc_mask.unsqueeze(1)]
+            n_query = self.query_list[code_idx]
+            if n_query > 0:
+                q_idx = torch.arange(query_offset, query_offset + n_query, device=device, dtype=torch.long)
+                q_emb = self.query_vector(q_idx).unsqueeze(0).expand(batch_beam, -1, -1)
+                step_embed_parts.append(q_emb)
+                step_mask_parts.append(stage_masks[code_idx].unsqueeze(1).expand(batch_beam, n_query, enc_len))
+                query_offset += n_query
+
+            step_embeds = torch.cat(step_embed_parts, dim=1)
+            step_enc_mask = torch.cat(step_mask_parts, dim=1)
+            dec_out = self.t5.decoder(
+                inputs_embeds=step_embeds,
+                encoder_hidden_states=encoder_hidden_states,
+                encoder_attention_mask=step_enc_mask,
+                past_key_values=past_key_values,
+                use_cache=True,
+                return_dict=True,
+            )
+            past_key_values = dec_out.past_key_values
+            step_hidden = dec_out.last_hidden_state[:, -1, :]
+            step_logits = self._project_hidden_to_logits(step_hidden).float()
+            log_probs = F.log_softmax(step_logits, dim=-1)
+
+            # Constrain next token via Trie
+            allowed_mask = torch.zeros((batch_beam, vocab_size), dtype=torch.bool)
+            if code_idx == 0:
+                root_allowed = candidate_trie.get([])
+                if root_allowed:
+                    allowed_mask[0::beam_width, root_allowed] = True
+            else:
+                gen_cpu = generated.detach().cpu().tolist()
+                scores_cpu = beam_scores.detach().cpu().tolist()
+                for row_idx in range(batch_beam):
+                    if scores_cpu[row_idx] <= -1e8:
+                        continue
+                    allowed = candidate_trie.get(gen_cpu[row_idx])
+                    if allowed:
+                        allowed_mask[row_idx, allowed] = True
+
+            log_probs = log_probs.masked_fill(~allowed_mask.to(device=device), float("-inf"))
+            cand_scores = (beam_scores[:, None] + log_probs).view(batch_size, beam_width * vocab_size)
+            next_scores, next_indices = torch.topk(cand_scores, k=beam_width, dim=-1, largest=True, sorted=True)
+
+            local_beam_idx = torch.div(next_indices, vocab_size, rounding_mode="floor")
+            next_tokens = next_indices % vocab_size
+            global_beam_idx = (batch_offsets + local_beam_idx).reshape(batch_beam)
+
+            beam_scores = next_scores.reshape(batch_beam)
+            next_tokens_flat = next_tokens.reshape(batch_beam, 1)
+            generated = torch.cat([generated.index_select(0, global_beam_idx), next_tokens_flat], dim=1)
+            prev_ids = next_tokens_flat
+            past_key_values = self._reorder_past_key_values(past_key_values, global_beam_idx)
+
+        return generated.view(batch_size, beam_width, self.identifier_len), beam_scores.view(batch_size, beam_width)
+
+
+def _max_observed_history_items(prepared_data: CAREModelDataset) -> int:
+    max_history = 0
+    for split in ("train", "valid", "test"):
+        dataset = prepared_data.get_train_dataset() if split == "train" else prepared_data.get_eval_dataset(split)
+        frame = getattr(dataset, "frame", None)
+        if frame is None or HISTORY_ITEM_IDS not in frame:
+            continue
+        for history in frame[HISTORY_ITEM_IDS].tolist():
+            max_history = max(max_history, len(history or ()))
+    return max_history
+
+
 class CAREModel(BaseRetrievalModel):
-    """RecBole3.0 adapter wrapping the faithful CARE implementation."""
+    """RecBole3.0 adapter wrapping CARE with Qwen2 or TIGER (T5) backbone."""
 
     config: CAREConfig
 
@@ -1010,21 +1332,34 @@ class CAREModel(BaseRetrievalModel):
         self._tokenizer: Any | None = None
         self._codec: CARETokenCodec | None = None
         self._care_lm: CARE | None = None
+        self._care_tiger: CARETiger | None = None
         self._prefix_fn: Callable | None = None
+        self._tiger_trie: Trie | None = None
 
     def ensure_initialized(self, prepared_data) -> None:
         self._ensure_initialized(prepared_data)
 
     def build_train_collator(self, prepared_data) -> BaseCollator:
         self._ensure_initialized(prepared_data)
+        if self.config.backbone == "tiger":
+            return CARETigerTrainCollator(self.config, prepared_data, codec=self._codec)
         self._care_lm.model.test = False
         return CARETrainCollator(self.config, prepared_data, tokenizer=self._tokenizer, codec=self._codec)
 
     def build_eval_collator(self, prepared_data) -> BaseCollator:
         self._ensure_initialized(prepared_data)
+        if self.config.backbone == "tiger":
+            return CARETigerEvalCollator(self.config, prepared_data, codec=self._codec)
         return CAREEvalCollator(self.config, prepared_data, tokenizer=self._tokenizer, codec=self._codec)
 
     def forward(self, batch: Mapping[str, torch.Tensor]) -> dict[str, Any]:
+        if self.config.backbone == "tiger":
+            outputs = self._care_tiger.forward_training(
+                input_ids=batch["input_ids"],
+                attention_mask=batch["attention_mask"],
+                labels=batch["labels"],
+            )
+            return {"loss": outputs.loss, "logits": outputs.logits}
         self._care_lm.model.test = False
         outputs = self._care_lm.forward_training(
             input_ids=batch["input_ids"],
@@ -1057,6 +1392,77 @@ class CAREModel(BaseRetrievalModel):
         if candidate_item_ids is not None:
             raise NotImplementedError("CARE supports full evaluation only.")
 
+        if self.config.backbone == "tiger":
+            return self._predict_tiger(
+                model_inputs,
+                k=k,
+                exclude_item_ids=exclude_item_ids,
+                exclude_mask=exclude_mask,
+            )
+        return self._predict_qwen2(
+            model_inputs,
+            k=k,
+            exclude_item_ids=exclude_item_ids,
+            exclude_mask=exclude_mask,
+        )
+
+    def _predict_tiger(
+        self,
+        model_inputs: Mapping[str, torch.Tensor],
+        *,
+        k: int,
+        exclude_item_ids: torch.Tensor | None = None,
+        exclude_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        codec = self._codec
+        care_tiger = self._care_tiger
+        device = model_inputs["input_ids"].device
+        batch_size = int(model_inputs["input_ids"].shape[0])
+        beam_width = max(int(k), int(self.config.num_beams))
+
+        sequences, seq_scores = care_tiger.beam_search_generate(
+            input_ids=model_inputs["input_ids"],
+            attention_mask=model_inputs["attention_mask"],
+            num_beams=beam_width,
+            candidate_trie=self._tiger_trie,
+        )
+        sequences_cpu = sequences.detach().cpu().tolist()
+        scores_cpu = seq_scores.detach().cpu().tolist()
+        excluded = self._excluded_item_sets(exclude_item_ids, exclude_mask, batch_size=batch_size)
+
+        predictions: list[list[int]] = []
+        for row in range(batch_size):
+            selected: list[int] = []
+            selected_set: set[int] = set()
+            for token_tuple, score in zip(sequences_cpu[row], scores_cpu[row]):
+                if not math.isfinite(score):
+                    continue
+                item_id = codec.token_ids_to_item_id(token_tuple)
+                if item_id is None or item_id in selected_set or item_id in excluded[row]:
+                    continue
+                selected.append(int(item_id))
+                selected_set.add(int(item_id))
+                if len(selected) == int(k):
+                    break
+            for item_id in codec.all_item_ids:
+                if len(selected) == int(k):
+                    break
+                if item_id not in selected_set and item_id not in excluded[row]:
+                    selected.append(int(item_id))
+                    selected_set.add(int(item_id))
+            predictions.append(selected[: int(k)])
+        return torch.tensor(predictions, dtype=torch.long, device=device)
+
+    def _predict_qwen2(
+        self,
+        model_inputs: Mapping[str, torch.Tensor],
+        *,
+        k: int,
+        exclude_item_ids: torch.Tensor | None = None,
+        exclude_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        device = model_inputs["input_ids"].device
+        batch_size = int(model_inputs["input_ids"].shape[0])
         codec = self._codec
         tokenizer = self._tokenizer
         care_lm = self._care_lm
@@ -1065,12 +1471,18 @@ class CAREModel(BaseRetrievalModel):
         care_lm.model.test = True
         care_lm.config.use_cache = True
         beam_width = max(int(k), int(self.config.num_beams))
+        # CARE forward_training only supervises the identifier_len code tokens
+        # (labels[:, :-1]) and never supervises EOS. Generating past identifier_len
+        # runs an out-of-distribution step whose untrained EOS log-prob (~-25 +- 2)
+        # corrupts beam_scores and scrambles the top-k ranking.
+        effective_max_new_tokens = min(int(self.config.max_new_token), int(codec.identifier_len))
 
         try:
             output = care_lm.generate(
                 input_ids=model_inputs["input_ids"],
                 attention_mask=model_inputs["attention_mask"],
-                max_new_tokens=int(self.config.max_new_token),
+                pad_token_id=tokenizer.pad_token_id,
+                max_new_tokens=effective_max_new_tokens,
                 prefix_allowed_tokens_fn=self._require_prefix_fn(),
                 num_beams=beam_width,
                 num_return_sequences=beam_width,
@@ -1120,6 +1532,58 @@ class CAREModel(BaseRetrievalModel):
         if self._codec is not None:
             return
 
+        if self.config.backbone == "tiger":
+            self._init_tiger_backbone(prepared_data, codec)
+            return
+
+        self._init_qwen2_backbone(codec)
+
+    def _init_tiger_backbone(self, prepared_data: CAREModelDataset, codec: CARETokenCodec) -> None:
+        from transformers import T5Config
+
+        pad_token = 0
+        base_user_token = codec.semantic_vocab_size + 1
+        eos_token = base_user_token + int(self.config.n_user_tokens)
+        vocab_size = eos_token + 1
+
+        if self.config.history_max_length is None:
+            max_history_items = max(_max_observed_history_items(prepared_data), 1)
+        else:
+            max_history_items = int(self.config.history_max_length)
+        max_positions = max(
+            max_history_items * codec.identifier_len + 2,
+            sum(self.config.query_list) + codec.identifier_len + 2,
+        )
+
+        t5_config = T5Config(
+            num_layers=int(self.config.num_layers),
+            num_decoder_layers=int(self.config.num_decoder_layers),
+            d_model=int(self.config.d_model),
+            d_ff=int(self.config.d_ff),
+            num_heads=int(self.config.num_heads),
+            d_kv=int(self.config.d_kv),
+            dropout_rate=float(self.config.dropout_rate),
+            activation_function=str(self.config.activation_function),
+            vocab_size=vocab_size,
+            pad_token_id=pad_token,
+            eos_token_id=eos_token,
+            decoder_start_token_id=pad_token,
+            feed_forward_proj=str(self.config.feed_forward_proj),
+            n_positions=max_positions,
+        )
+        care_tiger = CARETiger(
+            t5_config,
+            query_list=self.config.query_list,
+            progressive_list=self.config.progressive_list,
+            progressive_attn=bool(self.config.progressive_attn),
+            query_div_scale=float(self.config.query_div_scale),
+            identifier_len=codec.identifier_len,
+        )
+        self._tiger_trie = Trie([list(codec.item_token_ids(item_id)) for item_id in codec.all_item_ids])
+        self._codec = codec
+        self._care_tiger = care_tiger
+
+    def _init_qwen2_backbone(self, codec: CARETokenCodec) -> None:
         from transformers import AutoTokenizer, Qwen2Config
 
         tokenizer = AutoTokenizer.from_pretrained(
@@ -1165,7 +1629,10 @@ class CAREModel(BaseRetrievalModel):
         care_lm.config.eos_token_id = tokenizer.eos_token_id
 
         candidate_trie = Trie(
-            [[1] + tokenizer.encode(candidate) + [tokenizer.eos_token_id] for candidate in codec.all_items]
+            [
+                [1] + tokenizer.encode(candidate, add_special_tokens=False) + [tokenizer.eos_token_id]
+                for candidate in codec.all_items
+            ]
         )
         self._prefix_fn = prefix_allowed_tokens_fn(candidate_trie, tokenizer, self.config.special_token_for_answer)
 
@@ -1213,4 +1680,4 @@ def _resolve_torch_dtype(value):
     raise ValueError(f"Unsupported CARE torch_dtype: {value!r}")
 
 
-__all__ = ["CAREModel", "CARE", "Qwen2Model_AdaptiveAttn_Custom", "Trie", "prefix_allowed_tokens_fn"]
+__all__ = ["CAREModel", "CARE", "CARETiger", "Qwen2Model_AdaptiveAttn_Custom", "Trie", "prefix_allowed_tokens_fn"]

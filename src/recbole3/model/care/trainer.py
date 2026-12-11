@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,6 +25,10 @@ def _distributed_barrier() -> None:
 class CARETrainerConfig(TrainerConfig):
     """RecBole-compatible trainer config aligned with CARE TrainingArguments."""
 
+    eval_batch_size: int | None = field(
+        default=None,
+        metadata={"help": "Batch size used for CARE validation and test evaluation."},
+    )
     warmup_steps: int = field(default=50, metadata={"help": "CARE TrainingArguments.warmup_steps."})
     warmup_ratio: float = field(default=0.0, metadata={"help": "Used when warmup_steps <= 0."})
     lr_scheduler_type: Literal[
@@ -37,6 +42,7 @@ class CARETrainerConfig(TrainerConfig):
         "reduce_lr_on_plateau",
     ] = field(default="cosine", metadata={"help": "CARE TrainingArguments.lr_scheduler_type."})
     logging_steps: int = field(default=10, metadata={"help": "CARE TrainingArguments.logging_steps."})
+    max_grad_norm: float | None = field(default=1.0, metadata={"help": "CARE TrainingArguments.max_grad_norm."})
     save_and_eval_strategy: Literal["epoch", "steps"] = field(
         default="epoch",
         metadata={"help": "CARE evaluation_strategy/save_strategy."},
@@ -50,6 +56,54 @@ class CARETrainer(Trainer):
 
     config_cls = CARETrainerConfig
     config: CARETrainerConfig
+
+    def __init__(self, config: CARETrainerConfig):
+        super().__init__(config)
+        self._building_eval_dataloader = False
+
+    def build_dataloader(
+        self,
+        dataset: Any,
+        collate_fn: Any,
+        *,
+        shuffle: bool,
+        batch_size: int | None = None,
+    ) -> Any:
+        effective_batch_size = batch_size
+        if effective_batch_size is None and self._building_eval_dataloader and self.config.eval_batch_size is not None:
+            effective_batch_size = int(self.config.eval_batch_size)
+        if effective_batch_size is None:
+            return super().build_dataloader(dataset, collate_fn, shuffle=shuffle)
+        if int(effective_batch_size) <= 0:
+            raise ValueError("CARE eval_batch_size must be positive.")
+
+        original_batch_size = self.config.batch_size
+        self.config.batch_size = int(effective_batch_size)
+        try:
+            return super().build_dataloader(dataset, collate_fn, shuffle=shuffle)
+        finally:
+            self.config.batch_size = original_batch_size
+
+    def _run_evaluation(
+        self,
+        model: BaseModel,
+        prepared_data: BaseTaskDataset,
+        split: Any,
+        accelerator: Any,
+        model_is_prepared: bool,
+    ) -> dict[str, Any]:
+        self._building_eval_dataloader = True
+        try:
+            with accelerator.autocast():
+                return super()._run_evaluation(
+                    model,
+                    prepared_data,
+                    split=split,
+                    accelerator=accelerator,
+                    model_is_prepared=model_is_prepared,
+                )
+        finally:
+            self._building_eval_dataloader = False
 
     def build_scheduler(self, optimizer: Optimizer, num_training_steps: int, *, steps_per_epoch: int | None = None) -> LRScheduler | ReduceLROnPlateau | None:
         if self.config.lr_scheduler_type == "reduce_lr_on_plateau":
@@ -72,10 +126,14 @@ class CARETrainer(Trainer):
         optimizer = self.build_optimizer(model)
         monitor = self._resolve_monitor(prepared_data)
         checkpoint_paths = self._resolve_checkpoint_paths(output_dir)
-        steps_per_epoch = max(1, len(train_dataloader))
+        accumulation_steps = max(1, int(self.config.gradient_accumulation_steps))
+        steps_per_epoch = max(1, math.ceil(len(train_dataloader) / accumulation_steps))
         num_training_steps = max(1, steps_per_epoch * int(self.config.max_epochs))
         scheduler = self.build_scheduler(optimizer, num_training_steps=num_training_steps, steps_per_epoch=steps_per_epoch)
-        model, optimizer, train_dataloader, scheduler = accelerator.prepare(model, optimizer, train_dataloader, scheduler)
+        if scheduler is None:
+            model, optimizer, train_dataloader = accelerator.prepare(model, optimizer, train_dataloader)
+        else:
+            model, optimizer, train_dataloader, scheduler = accelerator.prepare(model, optimizer, train_dataloader, scheduler)
 
         train_history: list[dict[str, Any]] = []
         valid_history: list[dict[str, Any]] = []
@@ -93,36 +151,65 @@ class CARETrainer(Trainer):
             epoch_start = time.perf_counter()
             model.train()
             epoch_losses: list[float] = []
-            progress_bar = self._create_train_progress_bar(train_dataloader, epoch=epoch, max_epochs=int(self.config.max_epochs))
+            progress_bar = self._create_train_progress_bar(
+                train_dataloader,
+                epoch=epoch,
+                max_epochs=int(self.config.max_epochs),
+                disable=not accelerator.is_main_process,
+            )
             for batch in progress_bar:
                 with accelerator.accumulate(model):
                     optimizer.zero_grad()
                     outputs = model.forward(batch)
                     loss = accelerator.unwrap_model(model).compute_loss(batch, outputs)
                     accelerator.backward(loss)
+                    if (
+                        self.config.max_grad_norm is not None
+                        and float(self.config.max_grad_norm) > 0
+                        and accelerator.sync_gradients
+                    ):
+                        accelerator.clip_grad_norm_(model.parameters(), float(self.config.max_grad_norm))
                     optimizer.step()
                     if scheduler is not None and self.config.lr_scheduler_type != "reduce_lr_on_plateau":
                         scheduler.step()
-                global_step += 1
                 loss_value = float(loss.detach().float().item())
                 losses.append(loss_value)
                 epoch_losses.append(loss_value)
-                if hasattr(progress_bar, "set_postfix_str") and global_step % log_every == 0:
-                    lr = optimizer.param_groups[0].get("lr", None)
-                    progress_bar.set_postfix_str(f"step={global_step} loss={loss_value:.6f} lr={lr}")
-                if self.config.save_and_eval_strategy == "steps" and global_step % eval_every == 0:
-                    bad_eval_count, best_value, best_epoch, best_step, stopped_early = self._care_validate_and_save(
-                        model, prepared_data, accelerator, monitor, checkpoint_paths, valid_history, epoch, global_step,
-                        bad_eval_count, best_value, best_epoch, best_step,
-                    )
-                    if stopped_early:
-                        break
+                if accelerator.sync_gradients:
+                    global_step += 1
+                    if hasattr(progress_bar, "set_postfix_str") and global_step % log_every == 0:
+                        lr = optimizer.param_groups[0].get("lr", None)
+                        progress_bar.set_postfix_str(f"step={global_step} loss={loss_value:.6f} lr={lr}")
+                    if self.config.save_and_eval_strategy == "steps" and global_step % eval_every == 0:
+                        bad_eval_count, best_value, best_epoch, best_step, stopped_early = self._care_validate_and_save(
+                            model, prepared_data, accelerator, monitor, checkpoint_paths, valid_history, epoch, global_step,
+                            bad_eval_count, best_value, best_epoch, best_step,
+                        )
+                        if stopped_early:
+                            break
             if hasattr(progress_bar, "close"):
                 progress_bar.close()
             epoch_loss = self._mean_or_none(epoch_losses)
-            train_history.append({"epoch": epoch, "step": global_step, "loss": epoch_loss, "losses": epoch_losses, "num_batches": len(epoch_losses), "elapsed_seconds": time.perf_counter() - epoch_start, "lr": optimizer.param_groups[0].get("lr", None)})
+            elapsed = time.perf_counter() - epoch_start
+            lr = optimizer.param_groups[0].get("lr", None)
+            train_history.append({"epoch": epoch, "step": global_step, "loss": epoch_loss, "losses": epoch_losses, "num_batches": len(epoch_losses), "elapsed_seconds": elapsed, "lr": lr})
             print(f"[care-train] epoch={epoch}/{int(self.config.max_epochs)} step={global_step} avg_loss={(f'{epoch_loss:.6f}' if epoch_loss is not None else 'n/a')}")
+            if (logger := getattr(self, "_logger", None)) is not None:
+                logger.log_epoch(
+                    epoch=epoch,
+                    max_epochs=int(self.config.max_epochs),
+                    loss=epoch_loss,
+                    num_batches=len(epoch_losses),
+                    elapsed_seconds=elapsed,
+                    lr=lr,
+                )
             if stopped_early:
+                if (logger := getattr(self, "_logger", None)) is not None:
+                    logger.log_early_stopping(
+                        stopped=True,
+                        epoch=epoch,
+                        patience=int(self.config.early_stopping.patience),
+                    )
                 break
             if self.config.save_and_eval_strategy == "epoch":
                 bad_eval_count, best_value, best_epoch, best_step, stopped_early = self._care_validate_and_save(
@@ -132,10 +219,24 @@ class CARETrainer(Trainer):
                 if scheduler is not None and self.config.lr_scheduler_type == "reduce_lr_on_plateau" and valid_history:
                     self._step_epoch_scheduler(scheduler, current_value=self._extract_monitor_value(valid_history[-1]["metrics"], monitor.name) if monitor else None)
                 if stopped_early:
+                    if (logger := getattr(self, "_logger", None)) is not None:
+                        logger.log_early_stopping(
+                            stopped=True,
+                            epoch=epoch,
+                            patience=int(self.config.early_stopping.patience),
+                        )
                     break
             if checkpoint_paths["last"] is not None:
                 self._save_model_checkpoint(model, accelerator, checkpoint_paths["last"])
                 accelerator.wait_for_everyone()
+
+        if not stopped_early:
+            if (logger := getattr(self, "_logger", None)) is not None:
+                logger.log_early_stopping(
+                    stopped=False,
+                    epoch=int(self.config.max_epochs),
+                    patience=int(self.config.early_stopping.patience),
+                )
 
         accelerator.wait_for_everyone()
         return {"train_history": train_history, "valid_history": valid_history, "data_stats": self._build_result_data_stats(prepared_data), "stopped_early": stopped_early, "best_epoch": best_epoch, "best_step": best_step, "best_metric": self._build_best_metric_payload(monitor, best_value), "checkpoint_paths": {k: (str(v) if v is not None else None) for k, v in checkpoint_paths.items()}}
@@ -160,6 +261,7 @@ class CARETrainer(Trainer):
                 _distributed_barrier()
                 print(f"[care-trainer] loaded best checkpoint before test: {best_checkpoint}")
 
+            self._reset_accelerator_state()
             print("[care-trainer] starting test evaluation via CAREModel.predict -> CARE.generate")
             test_result = self.evaluate(model, prepared_data, split="test")
             print("[care-trainer] finished test evaluation")
@@ -185,6 +287,8 @@ class CARETrainer(Trainer):
         result = self._run_validation_loss(model, prepared_data, accelerator, epoch=epoch, step=step)
         valid_history.append(result)
         print(f"[care-valid-loss] epoch={epoch} step={step} eval_loss={result['loss']:.6f}")
+        if (logger := getattr(self, "_logger", None)) is not None:
+            logger.log_validation(epoch=epoch, metrics=result["metrics"])
         current = float(result["loss"])
         improved = self._is_improvement(current, best_value, higher_is_better=monitor.higher_is_better, min_delta=float(self.config.early_stopping.min_delta))
         if improved:

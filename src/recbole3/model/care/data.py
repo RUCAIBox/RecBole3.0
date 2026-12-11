@@ -21,12 +21,15 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class CARETokenCodec:
-    """Map RecBole item ids to CARE textual SID tokens and back."""
+    """Map RecBole item ids to CARE textual SID tokens and TIGER integer tokens."""
 
     item_to_codes: dict[int, tuple[str, ...]]
     code_text_to_item: dict[str, int]
     identifier_len: int
     fallback_item_ids: tuple[int, ...]
+    item_to_token_ids: dict[int, tuple[int, ...]]
+    token_ids_to_item: dict[tuple[int, ...], int]
+    semantic_vocab_size: int
 
     @classmethod
     def from_file(cls, sid_file: str, *, num_items: int) -> "CARETokenCodec":
@@ -40,6 +43,8 @@ class CARETokenCodec:
             raise ValueError("CARE sid_file must be a JSON object keyed by RecBole remapped item ids.")
 
         item_to_codes: dict[int, tuple[str, ...]] = {}
+        raw_int_codes: dict[int, tuple[int, ...]] = {}
+        all_integer_sids = True
         width: int | None = None
         for raw_item_id, raw_codes in raw.items():
             try:
@@ -55,6 +60,10 @@ class CARETokenCodec:
             if len(codes) != width:
                 raise ValueError(f"All CAR SID lists must have length {width}; item_id {item_id} has {len(codes)}.")
             item_to_codes[item_id] = codes
+            if all(isinstance(v, int) and not isinstance(v, bool) for v in raw_codes):
+                raw_int_codes[item_id] = tuple(int(v) for v in raw_codes)
+            else:
+                all_integer_sids = False
 
         missing = sorted(set(range(int(num_items))) - set(item_to_codes))
         if missing:
@@ -67,7 +76,40 @@ class CARETokenCodec:
             if text in code_text_to_item:
                 raise ValueError(f"Duplicate CAR textual SID {text!r} for items {code_text_to_item[text]} and {item_id}.")
             code_text_to_item[text] = item_id
-        return cls(item_to_codes, code_text_to_item, int(width or 0), tuple(sorted(item_to_codes)))
+
+        if all_integer_sids and raw_int_codes:
+            max_sid = max(value for sid in raw_int_codes.values() for value in sid)
+            item_to_token_ids = {
+                item_id: tuple(value + 1 for value in sid)
+                for item_id, sid in raw_int_codes.items()
+            }
+            semantic_vocab_size = max_sid + 1
+        else:
+            sorted_tokens = sorted({token for codes in item_to_codes.values() for token in codes})
+            token_to_int = {token: idx + 1 for idx, token in enumerate(sorted_tokens)}
+            item_to_token_ids = {
+                item_id: tuple(token_to_int[token] for token in codes)
+                for item_id, codes in item_to_codes.items()
+            }
+            semantic_vocab_size = len(sorted_tokens)
+
+        token_ids_to_item: dict[tuple[int, ...], int] = {}
+        for item_id, token_ids in item_to_token_ids.items():
+            if token_ids in token_ids_to_item:
+                raise ValueError(
+                    f"Duplicate CAR token-id SID {token_ids!r} for items {token_ids_to_item[token_ids]} and {item_id}."
+                )
+            token_ids_to_item[token_ids] = item_id
+
+        return cls(
+            item_to_codes=item_to_codes,
+            code_text_to_item=code_text_to_item,
+            identifier_len=int(width or 0),
+            fallback_item_ids=tuple(sorted(item_to_codes)),
+            item_to_token_ids=item_to_token_ids,
+            token_ids_to_item=token_ids_to_item,
+            semantic_vocab_size=int(semantic_vocab_size),
+        )
 
     @property
     def all_new_tokens(self) -> list[str]:
@@ -91,6 +133,12 @@ class CARETokenCodec:
 
     def code_text_to_id(self, code_text: str) -> int | None:
         return self.code_text_to_item.get(_normalize_code_text(code_text))
+
+    def item_token_ids(self, item_id: int) -> tuple[int, ...]:
+        return self.item_to_token_ids[int(item_id)]
+
+    def token_ids_to_item_id(self, token_ids: Sequence[int]) -> int | None:
+        return self.token_ids_to_item.get(tuple(int(tok) for tok in token_ids))
 
 
 def _normalize_code_text(code_text: Any) -> str:
@@ -118,7 +166,7 @@ class CAREModelDataset(BaseSequentialModelDataset):
         self.care_codec = CARETokenCodec.from_file(model_config.sid_file, num_items=int(self.get_num_items()))
         if len(model_config.query_list) != self.care_codec.identifier_len:
             raise ValueError("CAREConfig.query_list length must equal SID identifier length.")
-        if bool(model_config.progressive_attn):
+        if model_config.backbone == "qwen2" and bool(model_config.progressive_attn):
             if str(model_config.history_separator) != "" or bool(model_config.add_history_prefix):
                 raise ValueError(
                     "CAR progressive_attn requires compact CARE history: "
@@ -181,4 +229,82 @@ class CAREEvalCollator(_CAREBaseCollator):
         return batch
 
 
-__all__ = ["CAREEvalCollator", "CAREModelDataset", "CARETokenCodec", "CARETrainCollator"]
+class _CARETigerBaseCollator(BaseCollator):
+    """TIGER-style integer-token collator for CARE with T5 encoder-decoder backbone."""
+
+    def __init__(self, config: CAREConfig, prepared_data: CAREModelDataset, *, codec: CARETokenCodec) -> None:
+        super().__init__(config, prepared_data)
+        self.codec = codec
+        self.pad_token = 0
+        self.base_user_token = codec.semantic_vocab_size + 1
+        self.eos_token = self.base_user_token + int(config.n_user_tokens)
+
+    def _records(self, records: pd.DataFrame | Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+        return records.to_dict("records") if isinstance(records, pd.DataFrame) else list(records)
+
+    def _user_token(self, user_id: int) -> int:
+        return self.base_user_token + int(user_id) % int(self.config.n_user_tokens)
+
+    def _encode_inputs(self, rows: list[Mapping[str, Any]]) -> tuple[torch.Tensor, torch.Tensor]:
+        seq_list: list[list[int]] = []
+        mask_list: list[list[int]] = []
+        max_len = 2
+        for row in rows:
+            history = tuple(int(x) for x in (row.get(HISTORY_ITEM_IDS) or ()))
+            if self.config.history_max_length is not None:
+                history = history[-int(self.config.history_max_length):]
+            tokens = [self._user_token(int(row[USER_ID]))]
+            for item_id in history:
+                tokens.extend(self.codec.item_token_ids(item_id))
+            tokens.append(self.eos_token)
+            seq_list.append(tokens)
+            mask_list.append([1] * len(tokens))
+            if len(tokens) > max_len:
+                max_len = len(tokens)
+
+        padded_ids: list[list[int]] = []
+        padded_masks: list[list[int]] = []
+        for tokens, mask in zip(seq_list, mask_list):
+            pad_len = max_len - len(tokens)
+            padded_ids.append(tokens + [self.pad_token] * pad_len)
+            padded_masks.append(mask + [0] * pad_len)
+        return (
+            torch.tensor(padded_ids, dtype=torch.long),
+            torch.tensor(padded_masks, dtype=torch.long),
+        )
+
+
+class CARETigerTrainCollator(_CARETigerBaseCollator):
+    def __call__(self, records: pd.DataFrame | Sequence[Mapping[str, Any]]) -> dict[str, torch.Tensor]:
+        rows = self._records(records)
+        input_ids, attention_mask = self._encode_inputs(rows)
+        labels = torch.tensor(
+            [list(self.codec.item_token_ids(int(row[ITEM_ID]))) for row in rows],
+            dtype=torch.long,
+        )
+        return {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "labels": labels,
+        }
+
+
+class CARETigerEvalCollator(_CARETigerBaseCollator):
+    def __call__(self, records: pd.DataFrame | Sequence[Mapping[str, Any]]) -> dict[str, torch.Tensor]:
+        rows = self._records(records)
+        input_ids, attention_mask = self._encode_inputs(rows)
+        return {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "user_ids": torch.tensor([int(row[USER_ID]) for row in rows], dtype=torch.long),
+        }
+
+
+__all__ = [
+    "CAREEvalCollator",
+    "CAREModelDataset",
+    "CARETigerEvalCollator",
+    "CARETigerTrainCollator",
+    "CARETokenCodec",
+    "CARETrainCollator",
+]
