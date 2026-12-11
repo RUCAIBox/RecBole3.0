@@ -61,6 +61,12 @@ def activation_layer(activation_name: str | type[nn.Module] | None = "relu") -> 
             return nn.ReLU()
         if name == "leakyrelu":
             return nn.LeakyReLU()
+        if name == "gelu":
+            return nn.GELU()
+        if name in {"silu", "swish"}:
+            return nn.SiLU()
+        if name == "elu":
+            return nn.ELU()
         if name == "none":
             return None
     elif issubclass(activation_name, nn.Module):

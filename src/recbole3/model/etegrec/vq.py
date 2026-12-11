@@ -6,6 +6,7 @@ import torch.nn.functional as F
 
 from recbole3.model.etegrec.config import ETEGRecConfig
 from recbole3.model.etegrec.layers import MLPLayers
+from recbole3.model.etegrec.pretrain_layers import kmeans
 
 
 class RQVAE(nn.Module):
@@ -95,18 +96,31 @@ class VectorQuantizer(nn.Module):
         self.e_dim = int(config.e_dim)
         self.beta = float(config.beta)
         self.dist = str(config.dist).lower()
+        self.kl_tau = float(config.kl_tau)
+        if self.kl_tau <= 0:
+            raise ValueError(f"VectorQuantizer kl_tau must be positive, got {self.kl_tau}.")
+        self.kl_logit_mode = str(getattr(config, "kl_logit_mode", "raw")).lower()
+        if self.kl_logit_mode not in ("raw", "zscore", "cos"):
+            raise ValueError(f"Unsupported ETEGRec kl_logit_mode: {self.kl_logit_mode!r}.")
         self.kmeans_init = bool(config.kmeans_init)
-        if self.kmeans_init:
-            raise NotImplementedError("ETEGRec stage 4 does not initialize RQVAE codebooks with k-means.")
+        self.kmeans_iters = int(config.kmeans_iters)
 
         self.embedding = nn.Embedding(self.n_e, self.e_dim)
+        self.initted = not self.kmeans_init
         self.embedding.weight.data.uniform_(-1.0 / self.n_e, 1.0 / self.n_e)
 
     def get_codebook(self) -> torch.Tensor:
         return self.embedding.weight
 
+    def init_emb(self, data: torch.Tensor) -> None:
+        centers = kmeans(data, self.n_e, self.kmeans_iters)
+        self.embedding.weight.data.copy_(centers)
+        self.initted = True
+
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         latent = x.reshape(-1, self.e_dim)
+        if not self.initted and self.training:
+            self.init_emb(latent)
         if self.dist == "l2":
             distances = (
                 torch.sum(latent**2, dim=1, keepdim=True)
@@ -132,7 +146,23 @@ class VectorQuantizer(nn.Module):
             loss = self.beta * F.cross_entropy(-distances, indices.detach())
 
         x_q = x + (x_q - x).detach()
-        return x_q, loss, indices.view(x.shape[:-1]), one_hot, distances
+
+        if self.kl_logit_mode == "raw":
+            logits = -distances / self.kl_tau
+        elif self.kl_logit_mode == "zscore":
+            d_mean = distances.mean(dim=-1, keepdim=True)
+            d_std = torch.sqrt(distances.var(dim=-1, keepdim=True, unbiased=False) + 1e-6)
+            logits = -((distances - d_mean) / d_std) / self.kl_tau
+        elif self.kl_logit_mode == "cos":
+            cos_sim = torch.matmul(
+                F.normalize(latent, dim=-1),
+                F.normalize(self.embedding.weight, dim=-1).t(),
+            )
+            logits = cos_sim / self.kl_tau
+        else:
+            raise ValueError(f"Unsupported ETEGRec kl_logit_mode: {self.kl_logit_mode!r}.")
+
+        return x_q, loss, indices.view(x.shape[:-1]), one_hot, logits
 
 
 __all__ = ["RQVAE", "ResidualVectorQuantizer", "VectorQuantizer"]
