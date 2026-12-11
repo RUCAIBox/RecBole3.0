@@ -4,17 +4,22 @@ model:
   name: etegrec
   semantic_emb_file: ""
   rqvae_path: ""
-  history_max_length: 50
+  history_max_length: 20
   semantic_hidden_size: 256
+  sem_emb_pca: 0
+  sem_emb_whiten: true
+  text_field: metadata_text
+  sent_emb_model: ""
+  sent_emb_batch_size: 32
   code_num: 256
   code_length: 4
   num_beams: 20
   eval_topk: [5, 10]
-  num_layers: 6
-  num_decoder_layers: 6
+  num_layers: 4
+  num_decoder_layers: 4
   d_model: 128
-  d_ff: 512
-  num_heads: 4
+  d_ff: 1024
+  num_heads: 6
   d_kv: 64
   dropout_rate: 0.1
   activation_function: relu
@@ -28,6 +33,11 @@ model:
   beta: 0.25
   quant_loss_weight: 1.0
   tau: 0.07
+  kl_tau: 0.1
+  kl_logit_mode: cos
+  adapter_layers: [256]
+  adapter_activation: gelu
+  adapter_dropout: 0.0
   kmeans_init: false
   kmeans_iters: 100
   sk_epsilons: [0.0, 0.0, 0.0]
@@ -40,29 +50,29 @@ model:
   loss_type: mse
 
 trainer:
-  batch_size: 512
+  batch_size: 256
   eval_batch_size: 32
   eval_steps: 1
   shuffle: true
-  max_epochs: 1
+  max_epochs: 200
   lr_rec: 0.005
   lr_id: 0.0001
   cycle: 2
-  lr_scheduler_type: null
-  warmup_steps: 0
+  lr_scheduler_type: cosine
+  warmup_steps: 5000
   rec_warmup_steps: null
   id_warmup_steps: null
   warm_epoch: 10
   gradient_clip_norm: 1.0
   alpha: 1.0
   rec_code_loss: 1.0
-  rec_kl_loss: 0.0
-  rec_dec_cl_loss: 0.0
+  rec_kl_loss: 0.01
+  rec_dec_cl_loss: 0.03
   id_vq_loss: 1.0
   id_code_loss: 0.0
-  id_kl_loss: 0.0
-  id_dec_cl_loss: 0.0
-  finetune_enabled: false
+  id_kl_loss: 0.0001
+  id_dec_cl_loss: 0.0003
+  finetune_enabled: true
   finetune_epochs: 100
   finetune_lr: 0.0005
   finetune_patience: 10
@@ -84,7 +94,7 @@ trainer:
       weight_decay: 0.05
   eval:
     protocol: full
-    exclude_history: true
+    exclude_history: false
     metrics:
       - name: recall
         ks: [5, 10]

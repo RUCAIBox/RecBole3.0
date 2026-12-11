@@ -134,7 +134,9 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     pipeline = model_spec.pipeline_cls(cfg=cfg, model_spec=model_spec)
     with pipeline._accelerate_runtime_device(runtime_cfg.device):
-        fit_result = trainer.fit(model, prepared_data, output_dir=runtime_cfg.output_dir)
+        run_result = trainer.run(model, prepared_data, output_dir=runtime_cfg.output_dir)
+    fit_result = run_result["fit"]
+    test_result = run_result["test"]
 
     from accelerate import PartialState
 
@@ -142,6 +144,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     distributed_state.wait_for_everyone()
 
     if distributed_state.is_main_process:
+        best_metric = fit_result.get("best_metric") if isinstance(fit_result, dict) else None
+        best_epoch = fit_result.get("best_epoch") if isinstance(fit_result, dict) else None
+        print(f"[HSTU valid best] epoch={best_epoch} best_metric={best_metric}")
+        test_metrics = test_result.get("metrics") if isinstance(test_result, dict) else test_result
+        print(f"[HSTU test] metrics={test_metrics}")
+
         _load_best_checkpoint_if_available(model, fit_result)
         item_embeddings = model._item_embedding_module().weight[ITEM_ID_OFFSET:].detach().cpu().numpy()
         item_embeddings = item_embeddings.astype(np.float32, copy=False)

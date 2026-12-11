@@ -12,7 +12,7 @@ from recbole3.config import RuntimeConfig, instantiate_dataclass
 from recbole3.dataset import get_dataset_spec
 from recbole3.evaluation import EvalConfig
 from recbole3.model.etegrec.config import ETEGRecConfig
-from recbole3.model.etegrec.data import _resolve_semantic_embedding_path
+from recbole3.model.etegrec.data import _resolve_semantic_embedding_path, load_semantic_embeddings
 from recbole3.model.etegrec.pretrain_rqvae import RQVAE, build_pretrain_config
 from recbole3.model.etegrec.pretrain_trainer import ETEGRecRQVAEPretrainTrainer, ETEGRecRQVAEPretrainTrainerConfig
 from recbole3.run import compose_config
@@ -81,25 +81,32 @@ def main(argv: Sequence[str] | None = None) -> None:
     data_dir = Path(dataset._parser.data_dir)
 
     embedding_path = _resolve_semantic_embedding_path(model_cfg.semantic_emb_file, data_dir=data_dir)
-    embeddings = _load_embeddings(embedding_path, expected_dim=int(model_cfg.semantic_hidden_size))
-    if int(embeddings.shape[0]) != int(task_data.get_num_items()):
-        raise ValueError(
-            "ETEGRec RQVAE pretraining embeddings must contain one row per remapped item id. "
-            f"Expected {task_data.get_num_items()} rows, got {int(embeddings.shape[0])}."
-        )
+    embeddings = load_semantic_embeddings(
+        model_cfg.semantic_emb_file,
+        data_dir=data_dir,
+        num_items=int(task_data.get_num_items()),
+        semantic_hidden_size=int(model_cfg.semantic_hidden_size),
+        sem_emb_pca=int(model_cfg.sem_emb_pca),
+        sem_emb_whiten=bool(model_cfg.sem_emb_whiten),
+        item_table=task_data.get_item_table(),
+        text_field=str(model_cfg.text_field),
+        sent_emb_model=str(model_cfg.sent_emb_model),
+        sent_emb_batch_size=int(model_cfg.sent_emb_batch_size),
+    ).numpy()
 
+    defaults = ETEGRecRQVAEPretrainTrainerConfig()
     trainer_config = ETEGRecRQVAEPretrainTrainerConfig(
-        lr=float(getattr(cfg.trainer, "rqvae_pretrain_lr", 1e-3)),
-        epochs=int(getattr(cfg.trainer, "rqvae_pretrain_epochs", getattr(cfg.trainer, "max_epochs", 10000))),
-        batch_size=int(getattr(cfg.trainer, "rqvae_pretrain_batch_size", getattr(cfg.trainer, "batch_size", 1024))),
-        num_workers=int(getattr(cfg.trainer, "dataloader_num_workers", 2)),
-        eval_step=int(getattr(cfg.trainer, "rqvae_pretrain_eval_step", getattr(cfg.trainer, "eval_steps", 50))),
-        learner=str(getattr(cfg.trainer, "rqvae_pretrain_learner", getattr(cfg.trainer.optimizer, "name", "AdamW"))),
-        weight_decay=float(getattr(cfg.trainer, "rqvae_pretrain_weight_decay", getattr(cfg.trainer.optimizer, "kwargs", {}).get("weight_decay", 1e-4))),
-        lr_scheduler_type=str(getattr(cfg.trainer, "rqvae_pretrain_scheduler", "linear")),
-        warmup_epochs=int(getattr(cfg.trainer, "rqvae_pretrain_warmup_epochs", 50)),
-        save_limit=int(getattr(cfg.trainer, "rqvae_pretrain_save_limit", 3)),
-        gradient_clip_norm=float(getattr(cfg.trainer, "gradient_clip_norm", 1.0)),
+        lr=float(getattr(cfg.trainer, "rqvae_pretrain_lr", defaults.lr)),
+        epochs=int(getattr(cfg.trainer, "rqvae_pretrain_epochs", defaults.epochs)),
+        batch_size=int(getattr(cfg.trainer, "rqvae_pretrain_batch_size", defaults.batch_size)),
+        num_workers=int(getattr(cfg.trainer, "dataloader_num_workers", defaults.num_workers)),
+        eval_step=int(getattr(cfg.trainer, "rqvae_pretrain_eval_step", defaults.eval_step)),
+        learner=str(getattr(cfg.trainer, "rqvae_pretrain_learner", defaults.learner)),
+        weight_decay=float(getattr(cfg.trainer, "rqvae_pretrain_weight_decay", defaults.weight_decay)),
+        lr_scheduler_type=str(getattr(cfg.trainer, "rqvae_pretrain_scheduler", defaults.lr_scheduler_type)),
+        warmup_epochs=int(getattr(cfg.trainer, "rqvae_pretrain_warmup_epochs", defaults.warmup_epochs)),
+        save_limit=int(getattr(cfg.trainer, "rqvae_pretrain_save_limit", defaults.save_limit)),
+        gradient_clip_norm=float(getattr(cfg.trainer, "gradient_clip_norm", defaults.gradient_clip_norm)),
         device=str(runtime_cfg.device if runtime_cfg.device != "auto" else "auto"),
     )
     pretrain_config = build_pretrain_config(

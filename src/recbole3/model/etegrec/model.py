@@ -22,6 +22,7 @@ class ETEGRecForwardOutput:
     seq_latents: torch.FloatTensor | None = None
     seq_project_latents: torch.FloatTensor | None = None
     dec_latents: torch.FloatTensor | None = None
+    past_key_values: Any = None
 
 
 class ETEGRecModel(BaseRetrievalModel):
@@ -61,17 +62,18 @@ class ETEGRecModel(BaseRetrievalModel):
                 "ETEGRec semantic embedding row count changed after model-data construction. "
                 f"Expected {num_items}, got {int(semantic_embeddings.shape[0])}."
             )
-        if int(semantic_embeddings.shape[1]) != int(self.config.semantic_hidden_size):
+        semantic_dim = self.config.effective_semantic_hidden_size
+        if int(semantic_embeddings.shape[1]) != semantic_dim:
             raise ValueError(
-                "ETEGRec semantic embedding dimension does not match model.semantic_hidden_size. "
-                f"Expected {self.config.semantic_hidden_size}, got {int(semantic_embeddings.shape[1])}."
+                "ETEGRec semantic embedding dimension does not match model effective semantic dimension. "
+                f"Expected {semantic_dim}, got {int(semantic_embeddings.shape[1])}."
             )
         if self.semantic_embedding is not None:
             if self._num_items != num_items:
                 raise ValueError("ETEGRecModel was already initialized with a different item count.")
             return
 
-        embedding = nn.Embedding(num_items + 1, int(self.config.semantic_hidden_size), padding_idx=0)
+        embedding = nn.Embedding(num_items + 1, semantic_dim, padding_idx=0)
         with torch.no_grad():
             embedding.weight.zero_()
             embedding.weight[1:].copy_(semantic_embeddings.to(dtype=embedding.weight.dtype))
@@ -81,8 +83,17 @@ class ETEGRecModel(BaseRetrievalModel):
         self.token_embeddings = nn.ModuleList(
             [nn.Embedding(int(self.config.code_num), int(self.config.d_model)) for _ in range(int(self.config.code_length))]
         )
-        self.enc_adapter = MLPLayers([int(self.config.d_model), int(self.config.e_dim)])
-        self.dec_adapter = MLPLayers([int(self.config.d_model), int(self.config.semantic_hidden_size)])
+        adapter_hidden = [int(size) for size in self.config.adapter_layers]
+        self.enc_adapter = MLPLayers(
+            [int(self.config.d_model), *adapter_hidden, int(self.config.e_dim)],
+            dropout=float(self.config.adapter_dropout),
+            activation=self.config.adapter_activation,
+        )
+        self.dec_adapter = MLPLayers(
+            [int(self.config.d_model), *adapter_hidden, semantic_dim],
+            dropout=float(self.config.adapter_dropout),
+            activation=self.config.adapter_activation,
+        )
         self._t5 = self._build_t5()
         self._rqvae = self._build_rqvae()
         self.apply(self._init_weights)
@@ -99,6 +110,7 @@ class ETEGRecModel(BaseRetrievalModel):
         *,
         mode: str = "rec",
         use_alignment: bool = False,
+        alpha: float | None = None,
         rec_code_loss: float = 1.0,
         rec_kl_loss: float = 0.0,
         rec_dec_cl_loss: float = 0.0,
@@ -108,18 +120,28 @@ class ETEGRecModel(BaseRetrievalModel):
         id_dec_cl_loss: float = 0.0,
     ) -> dict[str, Any]:
         if mode == "rqvae":
-            parts = self.compute_rqvae_loss(batch["targets"])
+            parts = self._invoke_rqvae_loss(batch["targets"], alpha=alpha)
             return {key: value if key == "loss" else value.detach() for key, value in parts.items()}
         if mode == "tokenizer_loss":
-            rqvae_parts = self.compute_rqvae_loss(batch["targets"])
+            rqvae_parts = self._invoke_rqvae_loss(batch["targets"], alpha=alpha)
             vq_loss = rqvae_parts["loss"]
             zero = vq_loss * 0
             code_loss = zero
             kl_loss = zero
             dec_cl_loss = zero
-            if use_alignment:
-                alignment_outputs = self.forward(batch)
-                alignment_parts = self.compute_alignment_loss_parts(batch, alignment_outputs)
+            need_code = float(id_code_loss) != 0.0
+            need_kl = float(id_kl_loss) != 0.0
+            need_dec_cl = float(id_dec_cl_loss) != 0.0
+            if use_alignment and (need_code or need_kl or need_dec_cl):
+                with torch.no_grad():
+                    alignment_outputs = self.forward(batch)
+                alignment_parts = self._invoke_alignment_loss_parts(
+                    batch,
+                    alignment_outputs,
+                    compute_kl=need_kl,
+                    compute_dec_cl=need_dec_cl,
+                    freeze_rqvae=False,
+                )
                 code_loss = alignment_parts["code_loss"]
                 kl_loss = alignment_parts["kl_loss"]
                 dec_cl_loss = alignment_parts["dec_cl_loss"]
@@ -150,7 +172,16 @@ class ETEGRecModel(BaseRetrievalModel):
         labels = self._item_tokens_to_code_tokens(target_item_tokens).reshape(target_item_tokens.shape[0], -1)
         input_codes = input_codes.reshape(input_codes.shape[0], -1)
         attention_mask = input_codes.ne(-1)
-        outputs = self._forward_code_tokens(input_codes=input_codes, attention_mask=attention_mask, labels=labels)
+        need_rec_kl = mode == "rec_loss" and use_alignment and float(rec_kl_loss) != 0.0
+        need_rec_dec_cl = mode == "rec_loss" and use_alignment and float(rec_dec_cl_loss) != 0.0
+        outputs = self._forward_code_tokens(
+            input_codes=input_codes,
+            attention_mask=attention_mask,
+            labels=labels,
+            return_latents=(mode == "rec"),
+            return_enc_latent=(mode == "rec") or need_rec_kl,
+            return_dec_latent=(mode == "rec") or need_rec_dec_cl,
+        )
         loss = F.cross_entropy(outputs.logits.reshape(-1, int(self.config.code_num)), labels.detach().reshape(-1))
         if mode == "finetune":
             return {"loss": loss}
@@ -159,8 +190,14 @@ class ETEGRecModel(BaseRetrievalModel):
             zero = loss * 0
             kl_loss = zero
             dec_cl_loss = zero
-            if use_alignment:
-                alignment_parts = self.compute_alignment_loss_parts(batch, forward_outputs)
+            if need_rec_kl or need_rec_dec_cl:
+                alignment_parts = self._invoke_alignment_loss_parts(
+                    batch,
+                    forward_outputs,
+                    compute_kl=need_rec_kl,
+                    compute_dec_cl=need_rec_dec_cl,
+                    freeze_rqvae=True,
+                )
                 kl_loss = alignment_parts["kl_loss"]
                 dec_cl_loss = alignment_parts["dec_cl_loss"]
             total_loss = (
@@ -215,61 +252,110 @@ class ETEGRecModel(BaseRetrievalModel):
     @staticmethod
     def _first_occurrence_indices(item_tokens: torch.Tensor) -> torch.Tensor:
         flat_tokens = item_tokens.reshape(-1)
-        seen: set[int] = set()
-        indices: list[int] = []
-        for index, token in enumerate(flat_tokens.detach().cpu().tolist()):
-            token_id = int(token)
-            if token_id in seen:
-                continue
-            seen.add(token_id)
-            indices.append(index)
-        return torch.tensor(indices, dtype=torch.long, device=item_tokens.device)
+        if flat_tokens.numel() == 0:
+            return torch.empty(0, dtype=torch.long, device=item_tokens.device)
+        sorted_vals, perm = torch.sort(flat_tokens, stable=True)
+        is_first = torch.ones_like(sorted_vals, dtype=torch.bool)
+        is_first[1:] = sorted_vals[1:] != sorted_vals[:-1]
+        first_indices = perm[is_first]
+        return torch.sort(first_indices).values
 
-    def compute_alignment_loss_parts(self, batch: Mapping[str, torch.Tensor], outputs: dict[str, Any]) -> dict[str, torch.Tensor]:
+    def _invoke_alignment_loss_parts(
+        self,
+        batch: Mapping[str, torch.Tensor],
+        outputs: dict[str, Any],
+        *,
+        compute_kl: bool,
+        compute_dec_cl: bool,
+        freeze_rqvae: bool,
+    ) -> dict[str, torch.Tensor]:
+        if "compute_alignment_loss_parts" in self.__dict__:
+            return self.compute_alignment_loss_parts(batch, outputs)
+        return self.compute_alignment_loss_parts(
+            batch,
+            outputs,
+            compute_kl=compute_kl,
+            compute_dec_cl=compute_dec_cl,
+            freeze_rqvae=freeze_rqvae,
+        )
+
+    def _invoke_rqvae_loss(
+        self,
+        item_tokens: torch.Tensor,
+        *,
+        alpha: float | None = None,
+    ) -> dict[str, torch.Tensor]:
+        if "compute_rqvae_loss" in self.__dict__:
+            return self.compute_rqvae_loss(item_tokens)
+        return self.compute_rqvae_loss(item_tokens, alpha=alpha)
+
+    def compute_alignment_loss_parts(
+        self,
+        batch: Mapping[str, torch.Tensor],
+        outputs: dict[str, Any],
+        *,
+        compute_kl: bool = True,
+        compute_dec_cl: bool = True,
+        freeze_rqvae: bool = False,
+    ) -> dict[str, torch.Tensor]:
         target_item_tokens = batch.get("targets")
         if target_item_tokens is None:
             raise ValueError("ETEGRec alignment loss requires train batches with `targets`.")
         target_flatten = target_item_tokens.reshape(-1).long()
         target_flatten = target_flatten[target_flatten > 0]
-        if target_flatten.numel() == 0:
-            zero = self._semantic_embedding().weight.sum() * 0
-            return {"code_loss": self.compute_loss(batch, outputs), "kl_loss": zero, "dec_cl_loss": zero}
+        code_loss = self.compute_loss(batch, outputs)
+        zero = code_loss * 0
+        if target_flatten.numel() == 0 or (not compute_kl and not compute_dec_cl):
+            return {"code_loss": code_loss, "kl_loss": zero, "dec_cl_loss": zero}
 
         forward_outputs = outputs.get("outputs")
         if not isinstance(forward_outputs, ETEGRecForwardOutput):
             raise ValueError("ETEGRec alignment loss requires `outputs` from ETEGRecModel.forward(...).")
-        if forward_outputs.seq_project_latents is None or forward_outputs.dec_latents is None:
-            raise ValueError("ETEGRec forward outputs are missing alignment latents.")
-        if int(target_flatten.numel()) != int(forward_outputs.seq_project_latents.shape[0]):
+        if compute_kl and forward_outputs.seq_project_latents is None:
+            raise ValueError("ETEGRec forward outputs are missing encoder alignment latents.")
+        if compute_dec_cl and forward_outputs.dec_latents is None:
+            raise ValueError("ETEGRec forward outputs are missing decoder alignment latents.")
+        seq_batch_size = (
+            int(forward_outputs.seq_project_latents.shape[0])
+            if forward_outputs.seq_project_latents is not None
+            else int(forward_outputs.dec_latents.shape[0])
+        )
+        if int(target_flatten.numel()) != seq_batch_size:
             raise ValueError(
                 "ETEGRec alignment expects one target item per sequence, "
-                f"got {int(target_flatten.numel())} targets and {int(forward_outputs.seq_project_latents.shape[0])} sequences."
+                f"got {int(target_flatten.numel())} targets and {seq_batch_size} sequences."
             )
 
-        target_semantic_embs = self._semantic_embedding()(target_flatten)
-        target_recon_embs, _, _, _, target_code_logits = self._rqvae_module()(target_semantic_embs)
-        _, _, _, _, seq_code_logits = self._rqvae_module().rq(forward_outputs.seq_project_latents)
         first_indices = self._first_occurrence_indices(target_flatten)
+        unique_targets = target_flatten[first_indices]
+        target_semantic_embs = self._semantic_embedding()(unique_targets)
+        if freeze_rqvae:
+            with torch.no_grad():
+                target_unique_recon, _, _, _, target_unique_logits = self._rqvae_module()(target_semantic_embs)
+        else:
+            target_unique_recon, _, _, _, target_unique_logits = self._rqvae_module()(target_semantic_embs)
 
-        seq_unique_logits = -seq_code_logits[first_indices]
-        target_unique_logits = -target_code_logits[first_indices]
-        kl_loss = self.compute_discrete_contrastive_loss_kl(seq_unique_logits, target_unique_logits)
-        kl_loss = kl_loss + self.compute_discrete_contrastive_loss_kl(target_unique_logits, seq_unique_logits)
+        kl_loss = zero
+        if compute_kl:
+            _, _, _, _, seq_unique_logits = self._rqvae_module().rq(forward_outputs.seq_project_latents[first_indices])
+            kl_loss = self.compute_discrete_contrastive_loss_kl(seq_unique_logits, target_unique_logits)
+            kl_loss = kl_loss + self.compute_discrete_contrastive_loss_kl(target_unique_logits, seq_unique_logits)
 
-        target_unique_recon = target_recon_embs[first_indices]
-        dec_unique_latents = forward_outputs.dec_latents[first_indices]
-        dec_cl_loss = self.compute_contrastive_loss(
-            target_unique_recon,
-            dec_unique_latents,
-            temperature=float(self.config.tau),
-        )
-        dec_cl_loss = dec_cl_loss + self.compute_contrastive_loss(
-            dec_unique_latents,
-            target_unique_recon,
-            temperature=float(self.config.tau),
-        )
+        dec_cl_loss = zero
+        if compute_dec_cl:
+            dec_unique_latents = forward_outputs.dec_latents[first_indices]
+            dec_cl_loss = self.compute_contrastive_loss(
+                target_unique_recon,
+                dec_unique_latents,
+                temperature=float(self.config.tau),
+            )
+            dec_cl_loss = dec_cl_loss + self.compute_contrastive_loss(
+                dec_unique_latents,
+                target_unique_recon,
+                temperature=float(self.config.tau),
+            )
         return {
-            "code_loss": self.compute_loss(batch, outputs),
+            "code_loss": code_loss,
             "kl_loss": kl_loss,
             "dec_cl_loss": dec_cl_loss,
         }
@@ -288,6 +374,8 @@ class ETEGRecModel(BaseRetrievalModel):
         input_ids = model_inputs["input_ids"]
         if k <= 0:
             return torch.empty((int(input_ids.shape[0]), 0), dtype=torch.long, device=input_ids.device)
+        if self._item_codes is None or not self._code_to_item_ids:
+            self.refresh_item_codes()
         beam_width = max(int(self.config.num_beams), int(k))
         generated_codes = self._generate_code_tokens(
             input_ids=input_ids,
@@ -346,7 +434,12 @@ class ETEGRecModel(BaseRetrievalModel):
             self._code_to_item_ids.setdefault(tuple(int(token) for token in code), []).append(item_token)
         return codes
 
-    def compute_rqvae_loss(self, item_tokens: torch.Tensor) -> dict[str, torch.Tensor]:
+    def compute_rqvae_loss(
+        self,
+        item_tokens: torch.Tensor,
+        *,
+        alpha: float | None = None,
+    ) -> dict[str, torch.Tensor]:
         item_tokens = item_tokens.reshape(-1).long()
         item_tokens = item_tokens[item_tokens > 0]
         if item_tokens.numel() == 0:
@@ -361,7 +454,12 @@ class ETEGRecModel(BaseRetrievalModel):
             recon_loss = F.l1_loss(recon_embs, semantic_embs.detach(), reduction="mean")
         else:
             raise ValueError(f"ETEGRec stage 5 does not support loss_type={self.config.loss_type!r}.")
-        loss = recon_loss + float(getattr(self.config, "alpha", 1.0)) * rq_loss
+        effective_alpha = (
+            float(alpha)
+            if alpha is not None
+            else float(getattr(self.config, "quant_loss_weight", 1.0))
+        )
+        loss = recon_loss + effective_alpha * rq_loss
         return {"loss": loss, "recon_loss": recon_loss, "rq_loss": rq_loss}
 
     def _build_t5(self) -> nn.Module:
@@ -397,7 +495,7 @@ class ETEGRecModel(BaseRetrievalModel):
         for codebook_size in self.config.num_emb_list:
             if int(codebook_size) > int(self.config.code_num):
                 raise ValueError("ETEGRec num_emb_list entries must be <= model.code_num.")
-        return RQVAE(self.config, in_dim=int(self.config.semantic_hidden_size))
+        return RQVAE(self.config, in_dim=self.config.effective_semantic_hidden_size)
 
     def _load_rqvae_if_configured(self) -> None:
         path = str(self.config.rqvae_path or "").strip()
@@ -424,47 +522,79 @@ class ETEGRecModel(BaseRetrievalModel):
     def _forward_code_tokens(
         self,
         *,
-        input_codes: torch.Tensor,
+        input_codes: torch.Tensor | None = None,
         attention_mask: torch.Tensor,
         labels: torch.Tensor | None = None,
         decoder_input_ids: torch.Tensor | None = None,
         encoder_outputs: Any = None,
+        past_key_values: Any = None,
+        use_cache: bool = False,
+        cache_step: int | None = None,
+        return_latents: bool = True,
+        return_enc_latent: bool | None = None,
+        return_dec_latent: bool | None = None,
     ) -> ETEGRecForwardOutput:
         t5 = self._t5_module()
-        inputs_embeds = self._code_input_embeddings(input_codes, attention_mask)
+        inputs_embeds = None
+        if encoder_outputs is None:
+            if input_codes is None:
+                raise ValueError("ETEGRec requires `input_codes` when `encoder_outputs` is not provided.")
+            inputs_embeds = self._code_input_embeddings(input_codes, attention_mask)
 
         if decoder_input_ids is None and labels is None:
-            decoder_input_ids = torch.zeros((input_codes.shape[0], int(self.config.code_length)), dtype=torch.long, device=input_codes.device)
+            batch_size = int(attention_mask.shape[0])
+            decoder_input_ids = torch.zeros(
+                (batch_size, int(self.config.code_length)),
+                dtype=torch.long,
+                device=attention_mask.device,
+            )
         elif decoder_input_ids is None and labels is not None:
             decoder_input_ids = self._shift_right(labels)
 
-        decoder_inputs_embeds = self._decoder_input_embeddings(decoder_input_ids)
+        if cache_step is not None:
+            decoder_inputs_embeds = self._decoder_step_embedding(decoder_input_ids[:, -1:], step=cache_step)
+        else:
+            decoder_inputs_embeds = self._decoder_input_embeddings(decoder_input_ids)
+
         model_outputs = t5(
             attention_mask=attention_mask,
             inputs_embeds=inputs_embeds,
             decoder_inputs_embeds=decoder_inputs_embeds,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
             output_hidden_states=True,
             encoder_outputs=encoder_outputs,
         )
 
         decoder_outputs = model_outputs.decoder_hidden_states[-1]
         token_embeddings = self._token_embeddings()
-        code_logits = []
-        for index in range(min(decoder_inputs_embeds.shape[1], int(self.config.code_length))):
-            code_logits.append(torch.matmul(decoder_outputs[:, index], token_embeddings[index].weight.t()))
-        logits = torch.stack(code_logits, dim=1)
+        if cache_step is not None:
+            logits = torch.matmul(decoder_outputs[:, -1], token_embeddings[cache_step].weight.t()).unsqueeze(1)
+        else:
+            code_logits = []
+            for index in range(min(decoder_inputs_embeds.shape[1], int(self.config.code_length))):
+                code_logits.append(torch.matmul(decoder_outputs[:, index], token_embeddings[index].weight.t()))
+            logits = torch.stack(code_logits, dim=1)
 
-        seq_latents = model_outputs.encoder_last_hidden_state.clone()
-        seq_latents = seq_latents.masked_fill(~attention_mask.unsqueeze(-1), 0)
-        denom = attention_mask.sum(dim=1).clamp_min(1).unsqueeze(1)
-        seq_last_latents = torch.sum(seq_latents, dim=1) / denom
-        seq_project_latents = self._enc_adapter()(seq_last_latents)
-        dec_latents = self._dec_adapter()(decoder_outputs[:, 0])
+        need_enc = return_latents if return_enc_latent is None else return_enc_latent
+        need_dec = return_latents if return_dec_latent is None else return_dec_latent
+        seq_last_latents = None
+        seq_project_latents = None
+        dec_latents = None
+        if need_enc:
+            seq_latents = model_outputs.encoder_last_hidden_state.clone()
+            seq_latents = seq_latents.masked_fill(~attention_mask.unsqueeze(-1), 0)
+            denom = attention_mask.sum(dim=1).clamp_min(1).unsqueeze(1)
+            seq_last_latents = torch.sum(seq_latents, dim=1) / denom
+            seq_project_latents = self._enc_adapter()(seq_last_latents)
+        if need_dec:
+            dec_latents = self._dec_adapter()(decoder_outputs[:, 0])
         return ETEGRecForwardOutput(
             logits=logits,
             seq_latents=seq_last_latents,
             seq_project_latents=seq_project_latents,
             dec_latents=dec_latents,
+            past_key_values=model_outputs.past_key_values if use_cache else None,
         )
 
     def _item_tokens_to_code_tokens(self, item_tokens: torch.Tensor) -> torch.Tensor:
@@ -497,6 +627,14 @@ class ETEGRecModel(BaseRetrievalModel):
             )
         return torch.tensor(all_item_codes, dtype=torch.long, device=device)
 
+    def _reorder_past_key_values(self, past_key_values: Any, beam_idx: torch.Tensor) -> Any:
+        if past_key_values is None:
+            return None
+        if hasattr(past_key_values, "batch_select_indices"):
+            past_key_values.batch_select_indices(beam_idx)
+            return past_key_values
+        return self._t5_module()._reorder_cache(past_key_values, beam_idx)
+
     def _generate_code_tokens(
         self,
         *,
@@ -504,10 +642,20 @@ class ETEGRecModel(BaseRetrievalModel):
         num_beams: int,
         num_return_sequences: int,
     ) -> torch.Tensor:
+        from transformers.modeling_outputs import BaseModelOutput
+
         input_codes = self._item_tokens_to_code_tokens(input_ids).reshape(input_ids.shape[0], -1)
         attention_mask = input_codes.ne(-1)
         batch_size = int(input_ids.shape[0])
-        input_codes = input_codes.repeat_interleave(num_beams, dim=0)
+
+        base_encoder_outputs = self._t5_module().get_encoder()(
+            inputs_embeds=self._code_input_embeddings(input_codes, attention_mask),
+            attention_mask=attention_mask,
+            return_dict=True,
+        )
+        encoder_outputs = BaseModelOutput(
+            last_hidden_state=base_encoder_outputs.last_hidden_state.repeat_interleave(num_beams, dim=0)
+        )
         attention_mask = attention_mask.repeat_interleave(num_beams, dim=0)
         decoder_input_ids = torch.zeros((batch_size * num_beams, 1), dtype=torch.long, device=input_ids.device)
         beam_scores = torch.zeros((batch_size, num_beams), dtype=torch.float, device=input_ids.device)
@@ -515,17 +663,18 @@ class ETEGRecModel(BaseRetrievalModel):
         beam_scores = beam_scores.reshape(-1)
         beam_offset = torch.arange(batch_size, device=input_ids.device).repeat_interleave(num_beams) * num_beams
 
-        encoder_outputs = self._t5_module().get_encoder()(
-            inputs_embeds=self._code_input_embeddings(input_codes, attention_mask),
-            attention_mask=attention_mask,
-            return_dict=True,
-        )
+        past_key_values = None
         while int(decoder_input_ids.shape[1]) < int(self.config.code_length) + 1:
+            step = int(decoder_input_ids.shape[1]) - 1
             outputs = self._forward_code_tokens(
-                input_codes=input_codes,
+                input_codes=None,
                 attention_mask=attention_mask,
-                decoder_input_ids=decoder_input_ids,
+                decoder_input_ids=decoder_input_ids[:, -1:],
                 encoder_outputs=encoder_outputs,
+                past_key_values=past_key_values,
+                use_cache=True,
+                cache_step=step,
+                return_latents=False,
             )
             next_token_logits = outputs.logits[:, -1, :]
             next_scores = torch.log_softmax(next_token_logits, dim=-1) + beam_scores[:, None]
@@ -537,10 +686,12 @@ class ETEGRecModel(BaseRetrievalModel):
             beam_scores = next_scores[:, :num_beams].reshape(-1)
             beam_next_tokens = next_tokens[:, :num_beams].reshape(-1)
             beam_idx = next_indices[:, :num_beams].reshape(-1)
+            reorder_idx = beam_idx + beam_offset
             decoder_input_ids = torch.cat(
-                [decoder_input_ids[beam_idx + beam_offset, :], beam_next_tokens.unsqueeze(-1)],
+                [decoder_input_ids[reorder_idx, :], beam_next_tokens.unsqueeze(-1)],
                 dim=-1,
             )
+            past_key_values = self._reorder_past_key_values(outputs.past_key_values, reorder_idx)
 
         selection_mask = torch.zeros(batch_size, num_beams, dtype=torch.bool, device=input_ids.device)
         selection_mask[:, :num_return_sequences] = True
@@ -561,6 +712,11 @@ class ETEGRecModel(BaseRetrievalModel):
         pad_embedding = self._t5_module().shared.weight[0].to(dtype=inputs_embeds.dtype, device=inputs_embeds.device)
         inputs_embeds = torch.where(attention_mask.unsqueeze(-1), inputs_embeds, pad_embedding.view(1, 1, -1))
         return inputs_embeds
+
+    def _decoder_step_embedding(self, decoder_step_ids: torch.Tensor, *, step: int) -> torch.Tensor:
+        token_embeddings = self._token_embeddings()
+        embedding = self._t5_module().shared if step == 0 else token_embeddings[step - 1]
+        return embedding(decoder_step_ids)
 
     def _decoder_input_embeddings(self, decoder_input_ids: torch.Tensor) -> torch.Tensor:
         token_embeddings = self._token_embeddings()

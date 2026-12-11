@@ -273,7 +273,7 @@ class VectorQuantizer(nn.Module):
             commitment_loss = F.mse_loss(x_q.detach(), x)
             loss = codebook_loss + self.beta * commitment_loss
         elif self.dist in {"dot", "cos"}:
-            logits = -torch.matmul(F.normalize(latent.detach(), dim=-1), F.normalize(self.embedding.weight, dim=-1).t()) / self.tau
+            logits = torch.matmul(F.normalize(latent.detach(), dim=-1), F.normalize(self.embedding.weight, dim=-1).t()) / self.tau
             loss = self.beta * F.cross_entropy(logits, indices.detach())
         else:
             raise NotImplementedError(f"Unsupported ETEGRec RQVAE distance: {self.dist}")

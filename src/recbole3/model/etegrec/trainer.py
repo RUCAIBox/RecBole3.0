@@ -8,7 +8,6 @@ from typing import Any
 
 import torch
 from torch.optim import Optimizer
-from transformers.optimization import get_scheduler
 
 from recbole3.dataset import BaseTaskDataset
 from recbole3.model.base import BaseModel
@@ -22,10 +21,14 @@ class ETEGRecTrainer(Trainer):
 
     config: ETEGRecTrainerConfig
     config_cls = ETEGRecTrainerConfig
+    _REC_LOSS_KEYS: tuple[str, ...] = ("code_loss", "kl_loss", "dec_cl_loss")
+    _RQVAE_LOSS_KEYS: tuple[str, ...] = ("vq_loss", "recon_loss", "rq_loss", "code_loss", "kl_loss", "dec_cl_loss")
 
     def __init__(self, config: ETEGRecTrainerConfig):
         super().__init__(config)
         self._building_eval_dataloader = False
+        self._last_step_loss_parts: dict[str, float] = {}
+        self._last_epoch_loss_parts: dict[str, float] = {}
 
     def create_accelerator(self) -> Any:
         from accelerate import Accelerator
@@ -54,15 +57,16 @@ class ETEGRecTrainer(Trainer):
 
     def build_optimizers(self, model: ETEGRecModel) -> tuple[Optimizer, Optimizer]:
         optimizer_cls = self._resolve_optimizer_class(self.config.optimizer.name)
+        extra_kwargs = {key: value for key, value in self.config.optimizer.kwargs.items() if key != "lr"}
         rec_optimizer = optimizer_cls(
             list(model.recommender_parameters()),
             lr=float(self.config.lr_rec),
-            weight_decay=float(self.config.optimizer.kwargs.get("weight_decay", 0.0)),
+            **extra_kwargs,
         )
         id_optimizer = optimizer_cls(
             list(model.rqvae_parameters()),
             lr=float(self.config.lr_id),
-            weight_decay=float(self.config.optimizer.kwargs.get("weight_decay", 0.0)),
+            **extra_kwargs,
         )
         return rec_optimizer, id_optimizer
 
@@ -124,8 +128,12 @@ class ETEGRecTrainer(Trainer):
 
         for epoch in range(1, int(self.config.max_epochs) + 1):
             epoch_start = time.perf_counter()
-            train_tokenizer = ((epoch - 1) % int(self.config.cycle)) == 0
+            zero_based_epoch = epoch - 1
+            train_tokenizer = (zero_based_epoch >= int(self.config.warm_epoch)) and (
+                (zero_based_epoch % int(self.config.cycle)) == 0
+            )
             mode = "rqvae" if train_tokenizer else "rec"
+            self._last_epoch_loss_parts = {}
             losses = self._train_epoch(
                 model=model,
                 dataloader=train_dataloader,
@@ -141,24 +149,52 @@ class ETEGRecTrainer(Trainer):
                 accelerator.unwrap_model(model).refresh_item_codes()
 
             epoch_loss = self._mean_or_none(losses)
+            loss_parts = self._ordered_loss_parts(self._last_epoch_loss_parts, train_tokenizer=train_tokenizer)
             elapsed = time.perf_counter() - epoch_start
-            train_history.append(
-                {
-                    "epoch": epoch,
-                    "mode": mode,
-                    "loss": epoch_loss,
-                    "losses": losses,
-                    "num_batches": len(losses),
-                    "elapsed_seconds": elapsed,
-                    "lr_rec": rec_optimizer.param_groups[0].get("lr"),
-                    "lr_id": id_optimizer.param_groups[0].get("lr"),
-                }
-            )
-            print(
-                f"[etegrec:{mode}] epoch={epoch}/{int(self.config.max_epochs)} "
-                f"avg_loss={(f'{epoch_loss:.6f}' if epoch_loss is not None else 'n/a')} "
-                f"num_batches={len(losses)}"
-            )
+            train_entry: dict[str, Any] = {
+                "epoch": epoch,
+                "mode": mode,
+                "loss": epoch_loss,
+                "losses": losses,
+                "num_batches": len(losses),
+                "elapsed_seconds": elapsed,
+                "lr_rec": rec_optimizer.param_groups[0].get("lr"),
+                "lr_id": id_optimizer.param_groups[0].get("lr"),
+            }
+            if loss_parts:
+                train_entry["loss_parts"] = dict(loss_parts)
+                train_entry.update(loss_parts)
+            train_history.append(train_entry)
+            if bool(getattr(accelerator, "is_main_process", True)):
+                parts_str = self._format_loss_parts(loss_parts)
+                parts_suffix = f" {parts_str}" if parts_str else ""
+                print(
+                    f"[etegrec:{mode}] epoch={epoch}/{int(self.config.max_epochs)} "
+                    f"avg_loss={(f'{epoch_loss:.6f}' if epoch_loss is not None else 'n/a')}"
+                    f"{parts_suffix} "
+                    f"num_batches={len(losses)}"
+                )
+                if (logger := getattr(self, "_logger", None)) is not None:
+                    active_lr = (
+                        id_optimizer.param_groups[0].get("lr")
+                        if train_tokenizer
+                        else rec_optimizer.param_groups[0].get("lr")
+                    )
+                    logger.log_epoch(
+                        epoch=epoch,
+                        max_epochs=int(self.config.max_epochs),
+                        loss=epoch_loss,
+                        num_batches=len(losses),
+                        elapsed_seconds=elapsed,
+                        lr=active_lr,
+                        mode=mode,
+                        code_loss=loss_parts.get("code_loss"),
+                        kl_loss=loss_parts.get("kl_loss"),
+                        dec_cl_loss=loss_parts.get("dec_cl_loss"),
+                        vq_loss=loss_parts.get("vq_loss"),
+                        recon_loss=loss_parts.get("recon_loss"),
+                        rq_loss=loss_parts.get("rq_loss"),
+                    )
 
             valid_result: dict[str, Any] | None = None
             if (epoch % eval_steps == 0) or (epoch == int(self.config.max_epochs)):
@@ -172,10 +208,13 @@ class ETEGRecTrainer(Trainer):
                 )
                 valid_result["epoch"] = epoch
                 valid_history.append(valid_result)
-                print(
-                    f"[eval:valid] epoch={epoch}/{int(self.config.max_epochs)} "
-                    f"metrics={self._format_metrics(valid_result['metrics'])}"
-                )
+                if bool(getattr(accelerator, "is_main_process", True)):
+                    print(
+                        f"[eval:valid] epoch={epoch}/{int(self.config.max_epochs)} "
+                        f"metrics={self._format_metrics(valid_result['metrics'])}"
+                    )
+                    if (logger := getattr(self, "_logger", None)) is not None:
+                        logger.log_validation(epoch=epoch, metrics=valid_result["metrics"])
 
             current_value: float | None = None
             improved = False
@@ -206,7 +245,21 @@ class ETEGRecTrainer(Trainer):
                 and bad_epoch_count >= int(self.config.early_stopping.patience)
             ):
                 stopped_early = True
+                if (logger := getattr(self, "_logger", None)) is not None:
+                    logger.log_early_stopping(
+                        stopped=True,
+                        epoch=epoch,
+                        patience=int(self.config.early_stopping.patience),
+                    )
                 break
+
+        if not stopped_early:
+            if (logger := getattr(self, "_logger", None)) is not None:
+                logger.log_early_stopping(
+                    stopped=False,
+                    epoch=int(self.config.max_epochs),
+                    patience=int(self.config.early_stopping.patience),
+                )
 
         result = {
             "train_history": train_history,
@@ -350,15 +403,32 @@ class ETEGRecTrainer(Trainer):
     ) -> list[float]:
         model.train()
         losses: list[float] = []
-        progress_bar = self._create_train_progress_bar(dataloader, epoch=epoch, max_epochs=int(self.config.max_epochs))
+        part_sums: dict[str, float] = {}
+        part_counts: dict[str, int] = {}
+        self._last_epoch_loss_parts = {}
+        progress_bar = self._create_train_progress_bar(
+            dataloader,
+            epoch=epoch,
+            max_epochs=int(self.config.max_epochs),
+            disable=not bool(getattr(accelerator, "is_main_process", True)),
+        )
         for batch in progress_bar:
+            self._last_step_loss_parts = {}
             if train_tokenizer:
                 loss = self._train_tokenizer_step(model, batch, id_optimizer, id_scheduler, accelerator, epoch=epoch)
             else:
                 loss = self._train_recommender_step(model, batch, rec_optimizer, rec_scheduler, accelerator, epoch=epoch)
             losses.append(float(loss.detach().float().item()))
+            for key, value in self._last_step_loss_parts.items():
+                part_sums[key] = part_sums.get(key, 0.0) + value
+                part_counts[key] = part_counts.get(key, 0) + 1
         if hasattr(progress_bar, "close"):
             progress_bar.close()
+        self._last_epoch_loss_parts = {
+            key: part_sums[key] / part_counts[key]
+            for key in part_sums
+            if part_counts.get(key, 0) > 0
+        }
         return losses
 
     def _train_recommender_step(
@@ -378,12 +448,13 @@ class ETEGRecTrainer(Trainer):
             loss_parts = model(
                 batch,
                 mode="rec_loss",
-                use_alignment=self._use_alignment(epoch),
+                use_alignment=True,
                 rec_code_loss=float(self.config.rec_code_loss),
                 rec_kl_loss=float(self.config.rec_kl_loss),
                 rec_dec_cl_loss=float(self.config.rec_dec_cl_loss),
             )
             loss = loss_parts["loss"]
+            self._last_step_loss_parts = self._extract_scalar_loss_parts(loss_parts)
             accelerator.backward(loss)
             self._clip_grad_norm(accelerator, unwrapped_model.recommender_parameters())
             optimizer.step()
@@ -409,18 +480,55 @@ class ETEGRecTrainer(Trainer):
                 batch,
                 mode="tokenizer_loss",
                 use_alignment=self._use_alignment(epoch),
+                alpha=float(self.config.alpha),
                 id_vq_loss=float(self.config.id_vq_loss),
                 id_code_loss=float(self.config.id_code_loss),
                 id_kl_loss=float(self.config.id_kl_loss),
                 id_dec_cl_loss=float(self.config.id_dec_cl_loss),
             )
             loss = loss_parts["loss"]
+            self._last_step_loss_parts = self._extract_scalar_loss_parts(loss_parts)
             accelerator.backward(loss)
             self._clip_grad_norm(accelerator, unwrapped_model.rqvae_parameters())
             optimizer.step()
             if scheduler is not None:
                 scheduler.step()
         return loss
+
+    @staticmethod
+    def _extract_scalar_loss_parts(loss_parts: Mapping[str, Any]) -> dict[str, float]:
+        extracted: dict[str, float] = {}
+        for key, value in loss_parts.items():
+            if key == "loss" or value is None:
+                continue
+            if isinstance(value, torch.Tensor):
+                if value.numel() == 1:
+                    extracted[str(key)] = float(value.detach().float().item())
+            elif isinstance(value, (int, float)):
+                extracted[str(key)] = float(value)
+        return extracted
+
+    def _ordered_loss_parts(
+        self,
+        loss_parts: Mapping[str, float],
+        *,
+        train_tokenizer: bool,
+    ) -> dict[str, float]:
+        if not loss_parts:
+            return {}
+        preferred_order = self._RQVAE_LOSS_KEYS if train_tokenizer else self._REC_LOSS_KEYS
+        ordered: dict[str, float] = {}
+        for key in preferred_order:
+            if key in loss_parts:
+                ordered[key] = float(loss_parts[key])
+        for key, value in loss_parts.items():
+            if key not in ordered:
+                ordered[key] = float(value)
+        return ordered
+
+    @staticmethod
+    def _format_loss_parts(loss_parts: Mapping[str, float]) -> str:
+        return " ".join(f"{key}={value:.6f}" for key, value in loss_parts.items())
 
     def _get_num_update_steps_per_epoch(self, train_dataloader: Any) -> int:
         accumulation_steps = max(1, int(self.config.gradient_accumulation_steps))
@@ -467,6 +575,8 @@ class ETEGRecTrainer(Trainer):
         scheduler_name = str(scheduler_type).strip().lower()
         if scheduler_name not in {"cosine", "linear", "constant"}:
             raise ValueError(f"Unsupported ETEGRec scheduler_type: {scheduler_type!r}")
+        from transformers.optimization import get_scheduler
+
         return get_scheduler(
             name=scheduler_name,
             optimizer=optimizer,
@@ -535,11 +645,28 @@ class ETEGRecTrainer(Trainer):
                     "lr_rec": optimizer.param_groups[0].get("lr"),
                 }
             )
-            print(
-                f"[etegrec:finetune] epoch={epoch}/{int(self.config.finetune_epochs)} "
-                f"avg_loss={(f'{epoch_loss:.6f}' if epoch_loss is not None else 'n/a')} "
-                f"num_batches={len(losses)}"
-            )
+            if bool(getattr(accelerator, "is_main_process", True)):
+                print(
+                    f"[etegrec:finetune] epoch={epoch}/{int(self.config.finetune_epochs)} "
+                    f"avg_loss={(f'{epoch_loss:.6f}' if epoch_loss is not None else 'n/a')} "
+                    f"num_batches={len(losses)}"
+                )
+                if (logger := getattr(self, "_logger", None)) is not None:
+                    logger.log_epoch(
+                        epoch=epoch,
+                        max_epochs=int(self.config.finetune_epochs),
+                        loss=epoch_loss,
+                        num_batches=len(losses),
+                        elapsed_seconds=elapsed,
+                        lr=optimizer.param_groups[0].get("lr"),
+                        mode="finetune",
+                        code_loss=epoch_loss,
+                        kl_loss=None,
+                        dec_cl_loss=None,
+                        vq_loss=None,
+                        recon_loss=None,
+                        rq_loss=None,
+                    )
 
             valid_result: dict[str, Any] | None = None
             if (epoch % eval_steps == 0) or (epoch == int(self.config.finetune_epochs)):
@@ -553,10 +680,13 @@ class ETEGRecTrainer(Trainer):
                 )
                 valid_result["epoch"] = epoch
                 valid_history.append(valid_result)
-                print(
-                    f"[eval:finetune-valid] epoch={epoch}/{int(self.config.finetune_epochs)} "
-                    f"metrics={self._format_metrics(valid_result['metrics'])}"
-                )
+                if bool(getattr(accelerator, "is_main_process", True)):
+                    print(
+                        f"[eval:finetune-valid] epoch={epoch}/{int(self.config.finetune_epochs)} "
+                        f"metrics={self._format_metrics(valid_result['metrics'])}"
+                    )
+                    if (logger := getattr(self, "_logger", None)) is not None:
+                        logger.log_validation(epoch=epoch, metrics=valid_result["metrics"])
 
             improved = False
             if monitor is not None and valid_result is not None:
@@ -611,6 +741,7 @@ class ETEGRecTrainer(Trainer):
             dataloader,
             epoch=epoch,
             max_epochs=int(self.config.finetune_epochs),
+            disable=not bool(getattr(accelerator, "is_main_process", True)),
         )
         for batch in progress_bar:
             loss = self._finetune_step(model, batch, optimizer, scheduler, accelerator)
@@ -642,10 +773,11 @@ class ETEGRecTrainer(Trainer):
 
     def _build_finetune_optimizer(self, model: ETEGRecModel) -> Optimizer:
         optimizer_cls = self._resolve_optimizer_class(self.config.optimizer.name)
+        extra_kwargs = {key: value for key, value in self.config.optimizer.kwargs.items() if key != "lr"}
         return optimizer_cls(
             list(model.recommender_parameters()),
             lr=float(self.config.finetune_lr),
-            weight_decay=float(self.config.optimizer.kwargs.get("weight_decay", 0.0)),
+            **extra_kwargs,
         )
 
     def _get_finetune_total_training_steps(self, train_dataloader: Any) -> int:
@@ -764,9 +896,10 @@ class ETEGRecTrainer(Trainer):
         *,
         epoch: int,
     ) -> dict[str, torch.Tensor]:
+        del epoch
         code_loss = model.compute_loss(batch, outputs)
         zero = code_loss * 0
-        use_alignment = self._use_alignment(epoch)
+        use_alignment = float(self.config.rec_kl_loss) != 0.0 or float(self.config.rec_dec_cl_loss) != 0.0
         kl_loss = zero
         dec_cl_loss = zero
         if use_alignment:
@@ -796,7 +929,11 @@ class ETEGRecTrainer(Trainer):
     ) -> dict[str, torch.Tensor]:
         vq_loss = rqvae_parts["loss"]
         zero = vq_loss * 0
-        use_alignment = self._use_alignment(epoch)
+        use_alignment = self._use_alignment(epoch) and (
+            float(self.config.id_code_loss) != 0.0
+            or float(self.config.id_kl_loss) != 0.0
+            or float(self.config.id_dec_cl_loss) != 0.0
+        )
         code_loss = zero
         kl_loss = zero
         dec_cl_loss = zero
@@ -830,14 +967,31 @@ class ETEGRecTrainer(Trainer):
     def _set_train_mode_for_recommender_step(self, model: ETEGRecModel) -> None:
         self._set_requires_grad(model.recommender_parameters(), True)
         self._set_requires_grad(model.rqvae_parameters(), False)
+        self._set_branch_train_mode(model, recommender_training=True, rqvae_training=False)
         if model.semantic_embedding is not None:
             model.semantic_embedding.requires_grad_(False)
 
     def _set_train_mode_for_tokenizer_step(self, model: ETEGRecModel) -> None:
         self._set_requires_grad(model.recommender_parameters(), False)
         self._set_requires_grad(model.rqvae_parameters(), True)
+        self._set_branch_train_mode(model, recommender_training=False, rqvae_training=True)
         if model.semantic_embedding is not None:
             model.semantic_embedding.requires_grad_(False)
+
+    @staticmethod
+    def _set_branch_train_mode(
+        model: ETEGRecModel,
+        *,
+        recommender_training: bool,
+        rqvae_training: bool,
+    ) -> None:
+        for attr in ("_t5", "token_embeddings", "enc_adapter", "dec_adapter"):
+            submodule = getattr(model, attr, None)
+            if submodule is not None:
+                submodule.train(recommender_training)
+        rqvae = getattr(model, "_rqvae", None)
+        if rqvae is not None:
+            rqvae.train(rqvae_training)
 
     @staticmethod
     def _set_requires_grad(parameters: Any, enabled: bool) -> None:
