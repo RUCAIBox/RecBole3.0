@@ -2,7 +2,7 @@
 
 model:
   name: lrurec
-  history_max_length: 200
+  history_max_length: 20
   hidden_size: 64
   num_blocks: 2
   dropout: 0.4
@@ -24,7 +24,7 @@ trainer:
   max_grad_norm: 5.0
   candidate_filename: retrieved.pkl
   candidate_topk: 20
-  save_full_score_matrix: true
+  save_full_score_matrix: false
   monitor: recall@10
   early_stopping:
     enabled: true
@@ -41,7 +41,7 @@ trainer:
       eps: 1.0e-9
   eval:
     protocol: full
-    exclude_history: true
+    exclude_history: false
     metrics:
       - name: recall
         ks: [1, 5, 10, 20, 50]

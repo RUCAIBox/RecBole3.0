@@ -36,7 +36,7 @@ trainer:
       weight_decay: 0.05
   eval:
     protocol: full
-    exclude_history: true
+    exclude_history: false
     metrics:
       - name: recall
         ks: [5, 10]

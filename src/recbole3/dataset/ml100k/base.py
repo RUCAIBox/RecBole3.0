@@ -23,7 +23,7 @@ ORIGINAL_ITEM_ID = "original_item_id"
 class ML100KBaseConfig(DatasetConfig):
     name: str = field(default="", metadata={"help": "MovieLens latest-small retrieval dataset name."})
     mapping_source: str = field(
-        default="/home/wangxiaolei/xujiale/LlamaRec/data/preprocessed/ml-100k_min_rating0-min_uc5-min_sc5/dataset.pkl",
+        default="data/ml-100k/dataset.pkl",
         metadata={"help": "Required original LlamaRec dataset.pkl used to preserve umap/smap exactly."},
     )
     processed_dir: str = field(default="data/processed", metadata={"help": "Processed cache root."})

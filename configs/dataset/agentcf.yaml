@@ -2,7 +2,7 @@
 
 dataset:
   name: agentcf
-  data_dir: /agentcf/dataset/
+  data_dir: data/agentcf
   dataset_name: CDs-100-user-dense
   item_file: CDs.item
   candidate_file_suffix: random

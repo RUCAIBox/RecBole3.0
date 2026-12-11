@@ -33,8 +33,8 @@ model:
   backbone_trainer: {}
 
   backend: openai
-  api_model_name: Qwen3.5-4B
-  api_base_url: http://127.0.0.1:8001/v1/chat/completions
+  api_model_name: "gpt-4o-mini"
+  api_base_url: "https://api.openai.com/v1/chat/completions"
   api_key_env: OPENAI_API_KEY
   temperature: 0.0
   max_output_tokens: 10

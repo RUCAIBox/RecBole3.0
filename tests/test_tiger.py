@@ -86,7 +86,7 @@ def test_tiger_config_loads_expected_defaults() -> None:
     assert cfg.trainer.optimizer.kwargs.lr == 0.003
     assert cfg.trainer.optimizer.kwargs.weight_decay == 0.05
     assert cfg.trainer.eval.protocol == "full"
-    assert cfg.trainer.eval.exclude_history is True
+    assert cfg.trainer.eval.exclude_history is False
 
 
 def test_tiger_sid_codec_reads_zero_based_item_sids_and_offsets_tokens(tmp_path: Path) -> None:

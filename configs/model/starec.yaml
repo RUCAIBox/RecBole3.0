@@ -32,7 +32,7 @@ model:
   prediction_liked_threshold: 5
   feedback_score_field: null
   feedback_positive_threshold: 0.0
-  backend: deterministic
+  backend: openai
   api_model_name: gpt-4o-mini
   api_base_url: https://api.openai.com/v1
   api_key_env: OPENAI_API_KEY
