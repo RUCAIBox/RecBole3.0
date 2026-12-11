@@ -72,7 +72,6 @@ from recbole3.model.agentcfpp import (
 from recbole3.model.care import (
     CAREConfig,
     CAREEvalCollator,
-    CAREModel,
     CAREModelDataset,
     CARETokenCodec,
     CARETrainCollator,
@@ -186,7 +185,7 @@ MODEL_TABLE: dict[str, ModelSpec] = {
         pipeline_cls=LazyImport("recbole3.model.agentcfpp.pipeline", "AgentCFPPPipeline"),
     ),
     "care": ModelSpec(
-        model_cls=CAREModel,
+        model_cls=LazyImport("recbole3.model.care.model", "CAREModel"),
         config_cls=CAREConfig,
         model_data_cls=CAREModelDataset,
         trainer_cls=CARETrainer,
@@ -364,7 +363,6 @@ __all__ = [
     "BaseSequentialModelDataset",
     "CAREConfig",
     "CAREEvalCollator",
-    "CAREModel",
     "CAREModelDataset",
     "CARETokenCodec",
     "CARETrainCollator",
