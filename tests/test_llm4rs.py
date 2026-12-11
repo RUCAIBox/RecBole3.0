@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import math
-import shutil
-import tempfile
 from pathlib import Path
 from random import Random
 from typing import Any
@@ -16,22 +14,11 @@ from recbole3.model.llm4rs.model import LLM4RSOutcome, LLM4RS_RECORD_INDEX
 from recbole3.model.llm4rs.pipeline import LLM4RSPipeline
 from recbole3.model.llm4rs.trainer import LLM4RSTrainer, LLM4RSTrainerConfig
 from recbole3.run import compose_config, run_experiment
-from tests.test_helpers import StubDataset, StubDatasetConfig, ensure_stub_tables
-
-
-@pytest.fixture
-def local_tmp_path() -> Path:
-    root = Path(__file__).resolve().parents[1] / ".pytest_tmp"
-    root.mkdir(parents=True, exist_ok=True)
-    temp_dir = Path(tempfile.mkdtemp(prefix="llm4rs-", dir=root))
-    try:
-        yield temp_dir
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+from tests.stubs import StubDataset, StubDatasetConfig, full_eval_config, write_hydra_stub_configs
 
 
 def _prepared_data(config: LLM4RSConfig) -> LLM4RSModelDataset:
-    prepared = StubDataset(StubDatasetConfig()).prepare(eval_config=EvalConfig(protocol="full"))
+    prepared = StubDataset(StubDatasetConfig()).prepare(eval_config=full_eval_config())
     valid_frame = prepared.get_eval_dataset("valid").frame.copy()
     test_frame = prepared.get_eval_dataset("test").frame.copy()
     valid_frame[CANDIDATE_ITEM_IDS] = [(2, 3, 4), (6, 5, 7)]
@@ -41,25 +28,21 @@ def _prepared_data(config: LLM4RSConfig) -> LLM4RSModelDataset:
     return LLM4RSModelDataset.from_task_dataset(prepared, model_config=config)
 
 
-def test_llm4rs_registration() -> None:
+def test_llm4rs_registration_and_defaults() -> None:
     spec = get_model_spec("llm4rs")
-
     assert spec.config_cls is LLM4RSConfig
     assert spec.model_cls is LLM4RSModel
     assert spec.model_data_cls is LLM4RSModelDataset
     assert spec.trainer_cls is LLM4RSTrainer
 
-
-def test_llm4rs_defaults_use_native_dataset_metadata_mode() -> None:
     cfg = compose_config(overrides=["dataset=amazon2014_retrieval", "model=llm4rs"])
-
     assert LLM4RSConfig().domain == "agnostic"
     assert cfg.model.domain == "agnostic"
     assert cfg.dataset.metadata_mode == "sentence"
 
 
 def test_llm4rs_random_fallback_samples_non_target_items_without_masking_history() -> None:
-    prepared = StubDataset(StubDatasetConfig()).prepare(eval_config=EvalConfig(protocol="full"))
+    prepared = StubDataset(StubDatasetConfig()).prepare(eval_config=full_eval_config())
     frame = LLM4RSPipeline._random_candidate_frame(
         prepared,
         split="test",
@@ -71,44 +54,34 @@ def test_llm4rs_random_fallback_samples_non_target_items_without_masking_history
     assert set(frame.iloc[0]["seen_item_ids"]).issubset(set(frame.iloc[0][CANDIDATE_ITEM_IDS]))
 
 
-def test_llm4rs_list_prompt_retains_official_format_and_examples() -> None:
-    config = LLM4RSConfig(ranking_policy="list", domain="Movie", example_num=1, backend="identity")
-    prepared = _prepared_data(config)
-    model = LLM4RSModel(config)
-    model.build_eval_collator(prepared)
-    model.configure_examples(prepared.get_eval_dataset("valid").frame.iloc[:1])
+def test_llm4rs_prompt_variants() -> None:
+    movie_cfg = LLM4RSConfig(ranking_policy="list", domain="Movie", example_num=1, backend="identity")
+    movie_data = _prepared_data(movie_cfg)
+    movie_model = LLM4RSModel(movie_cfg)
+    movie_model.build_eval_collator(movie_data)
+    movie_model.configure_examples(movie_data.get_eval_dataset("valid").frame.iloc[:1])
+    movie_prompt = movie_model.build_prompt(["Alpha Quest", "Bravo Tales"], [2, 3, 4])
 
-    prompt = model.build_prompt(["Alpha Quest", "Bravo Tales"], [2, 3, 4])
+    assert movie_prompt.startswith("You are a movie recommender system now.\n")
+    assert "Input: Here is the watching history of a user: Alpha Quest, Bravo Tales." in movie_prompt
+    assert "please rank the following candidate movies: (A) Charlie Harbor (B) Delta Echo (C) Forest Signal" in movie_prompt
+    assert "Output: The answer index is" in movie_prompt
 
-    assert prompt.startswith("You are a movie recommender system now.\n")
-    assert "Input: Here is the watching history of a user: Alpha Quest, Bravo Tales." in prompt
-    assert "please rank the following candidate movies: (A) Charlie Harbor (B) Delta Echo (C) Forest Signal" in prompt
-    assert "Output: The answer index is" in prompt
+    agnostic_cfg = LLM4RSConfig(ranking_policy="list", example_num=0, backend="identity")
+    agnostic_data = _prepared_data(agnostic_cfg)
+    agnostic_model = LLM4RSModel(agnostic_cfg)
+    agnostic_model.build_eval_collator(agnostic_data)
+    agnostic_prompt = agnostic_model.build_prompt(["Alpha Quest"], [2, 3, 4])
 
+    assert agnostic_prompt.startswith("You are a general-purpose recommender system now.\n")
+    assert "\n\nInput:" not in agnostic_prompt
+    assert "interaction history" in agnostic_prompt
+    assert "candidate items" in agnostic_prompt
 
-def test_llm4rs_agnostic_prompt_is_suitable_for_native_product_datasets() -> None:
-    config = LLM4RSConfig(ranking_policy="list", example_num=0, backend="identity")
-    prepared = _prepared_data(config)
-    model = LLM4RSModel(config)
-    model.build_eval_collator(prepared)
-
-    prompt = model.build_prompt(["Alpha Quest"], [2, 3, 4])
-
-    assert prompt.startswith("You are a general-purpose recommender system now.\n")
-    assert "\n\nInput:" not in prompt
-    assert "interaction history" in prompt
-    assert "candidate items" in prompt
-
-
-def test_llm4rs_prompt_without_instruction_starts_at_query() -> None:
-    config = LLM4RSConfig(ranking_policy="list", no_instruction=True, example_num=0, backend="identity")
-    prepared = _prepared_data(config)
-    model = LLM4RSModel(config)
-    model.build_eval_collator(prepared)
-
-    prompt = model.build_prompt(["Alpha Quest"], [2, 3, 4])
-
-    assert prompt.startswith("Input:")
+    no_inst_cfg = LLM4RSConfig(ranking_policy="list", no_instruction=True, example_num=0, backend="identity")
+    no_inst_model = LLM4RSModel(no_inst_cfg)
+    no_inst_model.build_eval_collator(agnostic_data)
+    assert no_inst_model.build_prompt(["Alpha Quest"], [2, 3, 4]).startswith("Input:")
 
 
 @pytest.mark.parametrize(
@@ -121,7 +94,6 @@ def test_llm4rs_prompt_without_instruction_starts_at_query() -> None:
 )
 def test_llm4rs_uses_policy_specific_default_system_prompts(ranking_policy: str, expected: str) -> None:
     model = LLM4RSModel(LLM4RSConfig(ranking_policy=ranking_policy, example_num=0, backend="openai"))
-
     assert expected in model._effective_system_prompt()
 
 
@@ -140,41 +112,21 @@ def test_llm4rs_eval_collator_retains_candidate_target_and_record_alignment() ->
     assert batch["record_indices"] == [7]
 
 
-def test_llm4rs_point_policy_retains_target_tie_positions() -> None:
-    config = LLM4RSConfig(ranking_policy="point", example_num=0, backend="identity")
-    prepared = _prepared_data(config)
-    model = LLM4RSModel(config)
-    model.build_eval_collator(prepared)
-
-    outcome = model.rank_candidate_batches([["Alpha Quest"]], [[2, 3, 4]])[0]
-
-    assert outcome.scores == (3, 3, 3)
-    assert outcome.target_ranks(2) == (0, 1, 2)
-
-
-def test_llm4rs_point_policy_keeps_rows_with_partial_subrequest_failures() -> None:
-    model = LLM4RSModel(LLM4RSConfig(ranking_policy="point", example_num=0, backend="identity"))
-
-    partial = model._parse_row_outcome((2, 3, 4), [((0,), "5"), ((1,), "invalid"), ((2,), "1")])
-    failed = model._parse_row_outcome((2, 3, 4), [((0,), None), ((1,), "invalid"), ((2,), None)])
-
-    assert partial.scores == (5, 0, 1)
-    assert partial.failed_subrequests == 1
-    assert partial.error is None
-    assert partial.target_ranks(2) == (0,)
-    assert failed.failed_subrequests == 3
-    assert failed.target_ranks(2) == ()
-
-
-def test_llm4rs_point_examples_follow_official_scores_and_shuffled_negative_choice() -> None:
+def test_llm4rs_point_policy_retains_target_tie_positions_and_examples() -> None:
     config = LLM4RSConfig(ranking_policy="point", candidate_num=5, example_num=3, candidate_seed=0, backend="identity")
     prepared = _prepared_data(config)
     model = LLM4RSModel(config)
     model.build_eval_collator(prepared)
+
+    tie_model = LLM4RSModel(LLM4RSConfig(ranking_policy="point", example_num=0, backend="identity"))
+    tie_model.build_eval_collator(prepared)
+    outcome = tie_model.rank_candidate_batches([["Alpha Quest"]], [[2, 3, 4]])[0]
+    assert outcome.scores == (3, 3, 3)
+    assert outcome.target_ranks(2) == (0, 1, 2)
+
     candidate_item_ids = (2, 3, 4, 5, 6)
     target_position = 0
     defined_point_scores = (1, 3, 5)
-
     examples: list[str] = []
     for example_index, rating in enumerate(defined_point_scores):
         negative_positions = [position for position in range(len(candidate_item_ids)) if position != target_position]
@@ -188,7 +140,6 @@ def test_llm4rs_point_examples_follow_official_scores_and_shuffled_negative_choi
             example_count=len(defined_point_scores),
         )
         examples.append(example)
-
         assert model._item_text(candidate_item_ids[expected_position]) in example
         assert f"Output: {rating}." in example
 
@@ -196,58 +147,59 @@ def test_llm4rs_point_examples_follow_official_scores_and_shuffled_negative_choi
     assert "Delta Echo" not in examples[0]
 
 
-def test_llm4rs_pair_policy_votes_over_all_candidate_pairs() -> None:
-    config = LLM4RSConfig(ranking_policy="pair", example_num=0, backend="identity")
-    prepared = _prepared_data(config)
-    model = LLM4RSModel(config)
-    model.build_eval_collator(prepared)
+@pytest.mark.parametrize(
+    ("ranking_policy", "partial_responses", "failed_responses", "expected_scores", "expected_ranks"),
+    [
+        (
+            "point",
+            [((0,), "5"), ((1,), "invalid"), ((2,), "1")],
+            [((0,), None), ((1,), "invalid"), ((2,), None)],
+            (5, 0, 1),
+            (0,),
+        ),
+        (
+            "pair",
+            [((0, 1), "A"), ((0, 2), "invalid"), ((1, 2), "B")],
+            [((0, 1), None), ((0, 2), "invalid"), ((1, 2), None)],
+            (1, 0, 1),
+            (0, 1),
+        ),
+    ],
+)
+def test_llm4rs_policies_handle_partial_and_total_subrequest_failures(
+    ranking_policy: str,
+    partial_responses: list[tuple[tuple[int, ...], str | None]],
+    failed_responses: list[tuple[tuple[int, ...], str | None]],
+    expected_scores: tuple[int, ...],
+    expected_ranks: tuple[int, ...],
+) -> None:
+    model = LLM4RSModel(LLM4RSConfig(ranking_policy=ranking_policy, example_num=0, backend="identity"))
 
-    outcome = model.rank_candidate_batches([["Alpha Quest"]], [[2, 3, 4]])[0]
+    partial = model._parse_row_outcome((2, 3, 4), partial_responses)
+    failed = model._parse_row_outcome((2, 3, 4), failed_responses)
 
-    assert outcome.scores == (2, 1, 0)
-    assert outcome.target_ranks(3) == (1,)
-    assert len(outcome.responses) == 3
-
-
-def test_llm4rs_pair_policy_keeps_rows_with_partial_subrequest_failures() -> None:
-    model = LLM4RSModel(LLM4RSConfig(ranking_policy="pair", example_num=0, backend="identity"))
-
-    partial = model._parse_row_outcome((2, 3, 4), [((0, 1), "A"), ((0, 2), "invalid"), ((1, 2), "B")])
-    failed = model._parse_row_outcome((2, 3, 4), [((0, 1), None), ((0, 2), "invalid"), ((1, 2), None)])
-
-    assert partial.scores == (1, 0, 1)
+    assert partial.scores == expected_scores
     assert partial.failed_subrequests == 1
     assert partial.error is None
-    assert partial.target_ranks(2) == (0, 1)
+    assert partial.target_ranks(2) == expected_ranks
     assert failed.failed_subrequests == 3
     assert failed.target_ranks(2) == ()
 
 
-def test_llm4rs_parsers_accept_common_short_responses() -> None:
-    candidates = (2, 3, 4)
-
-    assert LLM4RSModel._parse_list_response("The answer index is A B C.", candidates) == candidates
-    assert LLM4RSModel._parse_pair_response("The answer index is B.") == 1
-    assert LLM4RSModel._parse_pair_response("I choose B.") == 1
-    assert LLM4RSModel._parse_point_response("5/5") == 5
-    assert LLM4RSModel._parse_point_response("I rate it 4 out of 5.") == 4
-    assert LLM4RSModel._parse_point_response("15") is None
-
-
-def test_llm4rs_pair_evaluation_randomizes_target_choice_position() -> None:
+def test_llm4rs_pair_policy_votes_randomization_and_missing_target_guard() -> None:
     config = LLM4RSConfig(ranking_policy="pair", example_num=0, backend="identity", candidate_seed=2023)
     prepared = _prepared_data(config)
     model = LLM4RSModel(config)
     model.build_eval_collator(prepared)
 
-    outcome = model.rank_candidate_batches([["Alpha Quest"]], [[2, 3, 4]], target_item_ids=[2])[0]
+    outcome = model.rank_candidate_batches([["Alpha Quest"]], [[2, 3, 4]])[0]
+    assert outcome.scores == (2, 1, 0)
+    assert outcome.target_ranks(3) == (1,)
+    assert len(outcome.responses) == 3
 
-    assert outcome.scores == (1, 1, 1)
-    assert outcome.target_ranks(2) == (0, 1, 2)
-
-
-def test_llm4rs_pair_evaluation_reports_missing_target_context() -> None:
-    model = LLM4RSModel(LLM4RSConfig(ranking_policy="pair", example_num=0, backend="identity"))
+    target_outcome = model.rank_candidate_batches([["Alpha Quest"]], [[2, 3, 4]], target_item_ids=[2])[0]
+    assert target_outcome.scores == (1, 1, 1)
+    assert target_outcome.target_ranks(2) == (0, 1, 2)
 
     with pytest.raises(
         ValueError,
@@ -259,6 +211,17 @@ def test_llm4rs_pair_evaluation_reports_missing_target_context() -> None:
             target_item_ids=[9],
             record_indices=[17],
         )
+
+
+def test_llm4rs_parsers_accept_common_short_responses() -> None:
+    candidates = (2, 3, 4)
+
+    assert LLM4RSModel._parse_list_response("The answer index is A B C.", candidates) == candidates
+    assert LLM4RSModel._parse_pair_response("The answer index is B.") == 1
+    assert LLM4RSModel._parse_pair_response("I choose B.") == 1
+    assert LLM4RSModel._parse_point_response("5/5") == 5
+    assert LLM4RSModel._parse_point_response("I rate it 4 out of 5.") == 4
+    assert LLM4RSModel._parse_point_response("15") is None
 
 
 def test_llm4rs_pair_prompts_are_stable_across_batch_splits(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -365,22 +328,40 @@ def test_llm4rs_trainer_tracks_progress_failures_incrementally(monkeypatch: pyte
             eval=EvalConfig(protocol="full", metrics=(MetricSpec(name="recall", ks=(1,)),)),
         )
     )
-    original_target_ranks = LLM4RSOutcome.target_ranks
-    call_count = 0
+    postfix_updates: list[str] = []
+    closed = {"flag": False}
 
-    def count_target_ranks(outcome: LLM4RSOutcome, target_item_id: int) -> tuple[int, ...]:
-        nonlocal call_count
-        call_count += 1
-        return original_target_ranks(outcome, target_item_id)
+    class _FakeProgressBar:
+        def __init__(self, iterable):
+            self._iterable = iterable
 
-    monkeypatch.setattr(LLM4RSOutcome, "target_ranks", count_target_ranks)
+        def __iter__(self):
+            return iter(self._iterable)
 
-    trainer.evaluate(model, prepared, split="test")
+        def set_postfix_str(self, text: str) -> None:
+            postfix_updates.append(text)
 
-    assert call_count == 4
+        def close(self) -> None:
+            closed["flag"] = True
+
+    outcomes_by_batch = iter(
+        [
+            [LLM4RSOutcome((3, 2, 4), ranked_item_ids=(3, 2, 4))],  # hit
+            [LLM4RSOutcome((7, 5, 6), ranked_item_ids=(), error="parse_failed")],  # failed
+        ]
+    )
+    monkeypatch.setattr(trainer, "_create_progress_bar", lambda dl, *, split, disable=False: _FakeProgressBar(dl))
+    monkeypatch.setattr(model, "rank_candidate_batches", lambda *args, **kwargs: next(outcomes_by_batch))
+
+    result = trainer.evaluate(model, prepared, split="test")
+
+    assert closed["flag"] is True
+    assert postfix_updates == ["records=1/2 failed=0", "records=2/2 failed=1"]
+    assert result["failed_records"] == 1
+    assert result["metrics"]["recall@1"] == pytest.approx(0.5)
 
 
-def test_llm4rs_tie_aware_metrics_match_official_average() -> None:
+def test_llm4rs_metrics_cover_all_families_ties_and_policy_filtering() -> None:
     trainer = LLM4RSTrainer(
         LLM4RSTrainerConfig(
             eval=EvalConfig(
@@ -388,94 +369,77 @@ def test_llm4rs_tie_aware_metrics_match_official_average() -> None:
                 metrics=(
                     MetricSpec(name="ndcg", ks=(3,)),
                     MetricSpec(name="recall", ks=(1,)),
+                    MetricSpec(name="mrr", ks=(3,)),
+                    MetricSpec(name="precision", ks=(2,)),
+                    MetricSpec(name="map", ks=(3, 5)),
                 ),
             )
         )
     )
 
-    metrics = trainer._compute_metrics([(0, 1, 2)])
-
+    tie_metrics = trainer._compute_metrics([(0, 1, 2)], ranking_policy="list", candidate_num=3)
     expected_ndcg = (1.0 + 1.0 / math.log2(3) + 1.0 / math.log2(4)) / 3.0
-    assert metrics["ndcg@3"] == pytest.approx(expected_ndcg)
-    assert metrics["recall@1"] == pytest.approx(1.0 / 3.0)
+    assert tie_metrics["ndcg@3"] == pytest.approx(expected_ndcg)
+    assert tie_metrics["recall@1"] == pytest.approx(1.0 / 3.0)
+    assert tie_metrics["mrr@3"] == pytest.approx((1.0 + 0.5 + 1.0 / 3.0) / 3.0)
+    assert tie_metrics["precision@2"] == pytest.approx(((0.5 + 0.5 + 0.0) / 3.0))
+    assert tie_metrics["map@3"] == pytest.approx((1.0 + 0.5 + 1.0 / 3.0) / 3.0)
+    assert "map@5" not in tie_metrics  # k=5 > candidate_num=3 is omitted
+
+    # MAP is omitted on non-list policies, and failed empty rank tuples count as 0.0 misses.
+    pair_metrics = trainer._compute_metrics([(0,), ()], ranking_policy="pair", candidate_num=3)
+    assert pair_metrics["recall@1"] == pytest.approx(0.5)
+    assert "map@3" not in pair_metrics
 
 
-def test_llm4rs_failed_responses_count_as_metric_misses() -> None:
-    trainer = LLM4RSTrainer(
-        LLM4RSTrainerConfig(
-            eval=EvalConfig(protocol="full", metrics=(MetricSpec(name="recall", ks=(1,)),))
-        )
-    )
-
-    metrics = trainer._compute_metrics([(0,), ()])
-
-    assert metrics["recall@1"] == pytest.approx(0.5)
-
-
-def test_llm4rs_openai_backend_calls_local_compatible_endpoint(local_tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    config = LLM4RSConfig(
+def test_llm4rs_openai_backend_success_and_runtime_error_counting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ok_cfg = LLM4RSConfig(
         ranking_policy="list",
         example_num=0,
         backend="openai",
         async_dispatch=False,
-        api_response_cache_path=str(local_tmp_path / "responses.jsonl"),
+        api_response_cache_path=str(tmp_path / "responses.jsonl"),
     )
-    prepared = _prepared_data(config)
-    model = LLM4RSModel(config)
-    model.build_eval_collator(prepared)
+    prepared = _prepared_data(ok_cfg)
+    ok_model = LLM4RSModel(ok_cfg)
+    ok_model.build_eval_collator(prepared)
+    monkeypatch.setattr(ok_model, "_request_openai_response", lambda prompt: "A B C")
+    assert ok_model.rank_candidate_batches([["Alpha Quest"]], [[2, 3, 4]])[0].ordered_item_ids() == (2, 3, 4)
 
-    def _fake_request(prompt: str) -> str:
-        del prompt
-        return "A B C"
-
-    monkeypatch.setattr(model, "_request_openai_response", _fake_request)
-
-    outcome = model.rank_candidate_batches([["Alpha Quest"]], [[2, 3, 4]])[0]
-
-    assert outcome.ordered_item_ids() == (2, 3, 4)
-
-
-def test_llm4rs_openai_runtime_errors_count_as_failed_subrequests(monkeypatch: pytest.MonkeyPatch) -> None:
-    config = LLM4RSConfig(ranking_policy="pair", example_num=0, backend="openai", async_dispatch=False)
-    prepared = _prepared_data(config)
-    model = LLM4RSModel(config)
-    model.build_eval_collator(prepared)
+    err_cfg = LLM4RSConfig(
+        ranking_policy="pair",
+        example_num=0,
+        backend="openai",
+        async_dispatch=False,
+        api_response_cache_path=str(tmp_path / "err_responses.jsonl"),
+    )
+    err_model = LLM4RSModel(err_cfg)
+    err_model.build_eval_collator(prepared)
 
     def fail_request(prompt: str) -> str:
         raise RuntimeError(f"failed prompt: {prompt}")
 
-    monkeypatch.setattr(model, "_request_openai_response", fail_request)
-
-    outcome = model.rank_candidate_batches([["Alpha Quest"]], [[2, 3, 4]])[0]
-
+    monkeypatch.setattr(err_model, "_request_openai_response", fail_request)
+    outcome = err_model.rank_candidate_batches([["Alpha Quest"]], [[2, 3, 4]])[0]
     assert outcome.failed_subrequests == 3
     assert outcome.target_ranks(2) == ()
 
 
-def test_llm4rs_pipeline_runs_end_to_end_with_official_candidate_injection(local_tmp_path: Path) -> None:
-    ensure_stub_tables()
-    config_dir = local_tmp_path / "configs"
-    (config_dir / "dataset").mkdir(parents=True)
-    (config_dir / "model").mkdir(parents=True)
-    (config_dir / "config.yaml").write_text(
-        "\n".join(
-            [
-                "defaults:",
-                "  - dataset: stub_dataset",
-                "  - model: llm4rs_test",
-                "  - _self_",
-                "runtime:",
-                "  device: cpu",
-                f"  output_dir: {(local_tmp_path / 'outputs').as_posix()}",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    (config_dir / "dataset" / "stub_dataset.yaml").write_text(
-        "\n".join(
+def test_llm4rs_pipeline_runs_end_to_end_with_official_candidate_injection(
+    tmp_path: Path,
+    stub_tables: None,
+) -> None:
+    config_dir = write_hydra_stub_configs(
+        tmp_path,
+        dataset_name="stub_dataset",
+        model_name="llm4rs_test",
+        dataset_yaml="\n".join(
             [
                 "name: stub_dataset",
-                f"processed_dir: {(local_tmp_path / 'processed').as_posix()}",
+                f"processed_dir: {(tmp_path / 'processed').as_posix()}",
                 "split:",
                 "  strategy: leave_one_out",
                 "  order: chronological",
@@ -484,10 +448,7 @@ def test_llm4rs_pipeline_runs_end_to_end_with_official_candidate_injection(local
                 "  test_holdout_num: 1",
             ]
         ),
-        encoding="utf-8",
-    )
-    (config_dir / "model" / "llm4rs_test.yaml").write_text(
-        "\n".join(
+        model_yaml="\n".join(
             [
                 "# @package _global_",
                 "model:",
@@ -502,8 +463,8 @@ def test_llm4rs_pipeline_runs_end_to_end_with_official_candidate_injection(local
                 "  example_num: 0",
                 "  begin_index: 0",
                 "  shuffle_candidates: false",
-                f"  candidate_cache_dir: {(local_tmp_path / 'candidate_cache').as_posix()}",
-                f"  candidate_file_dir: {(local_tmp_path / 'candidate_files').as_posix()}",
+                f"  candidate_cache_dir: {(tmp_path / 'candidate_cache').as_posix()}",
+                f"  candidate_file_dir: {(tmp_path / 'candidate_files').as_posix()}",
                 "  use_candidate_file: false",
                 "  backend: identity",
                 "trainer:",
@@ -519,7 +480,6 @@ def test_llm4rs_pipeline_runs_end_to_end_with_official_candidate_injection(local
                 "        ks: [3]",
             ]
         ),
-        encoding="utf-8",
     )
 
     result = run_experiment(compose_config(config_dir=config_dir))

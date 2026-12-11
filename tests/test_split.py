@@ -1,18 +1,33 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+
 import pandas as pd
+import pytest
 
-from recbole3.dataset import CANDIDATE_ITEM_IDS, ITEM_ID, LABEL, SEEN_ITEM_IDS, SplitConfig, TIMESTAMP, USER_ID
+from recbole3.dataset import (
+    BaseDatasetParser,
+    BaseTaskDataset,
+    CANDIDATE_ITEM_IDS,
+    ITEM_ID,
+    LABEL,
+    ParsedData,
+    SEEN_ITEM_IDS,
+    SplitConfig,
+    TIMESTAMP,
+    USER_ID,
+)
+from recbole3.dataset.base import DatasetConfig
 from recbole3.evaluation import EvalConfig
-from tests.test_helpers import StubDataset, StubDatasetConfig, StubRankingDataset, StubRankingDatasetConfig
-
-
-def _labeled_eval_config() -> EvalConfig:
-    return EvalConfig(protocol="labeled")
-
-
-def _full_eval_config() -> EvalConfig:
-    return EvalConfig(protocol="full")
+from tests.stubs import (
+    StubDataset,
+    StubDatasetConfig,
+    StubRankingDataset,
+    StubRankingDatasetConfig,
+    full_eval_config,
+    labeled_eval_config,
+    sampled_eval_config,
+)
 
 
 def _rows(dataset, columns: list[str] | None = None) -> list[dict]:
@@ -20,6 +35,34 @@ def _rows(dataset, columns: list[str] | None = None) -> list[dict]:
     if columns is not None:
         frame = frame.loc[:, columns]
     return frame.to_dict("records")
+
+
+def _make_custom_dataset(parsed: ParsedData, split: SplitConfig) -> BaseTaskDataset:
+    @dataclass(slots=True)
+    class CustomConfig(DatasetConfig):
+        name: str = field(default="custom_split_dataset")
+        split: SplitConfig = field(default_factory=lambda: split)
+
+    class CustomParser(BaseDatasetParser):
+        def parse(self) -> ParsedData:
+            return parsed
+
+    class CustomDataset(BaseTaskDataset):
+        config_cls = CustomConfig
+        parser_cls = CustomParser
+
+    return CustomDataset(CustomConfig())
+
+
+def test_unprepared_dataset_access_and_invalid_protocol_raise() -> None:
+    dataset = StubRankingDataset(StubRankingDatasetConfig())
+    with pytest.raises(RuntimeError, match="must be prepared"):
+        dataset.get_train_dataset()
+    with pytest.raises(RuntimeError, match="must be prepared"):
+        _ = dataset.task
+
+    with pytest.raises(ValueError, match="only supports eval protocols 'labeled', 'full', and 'sampled'"):
+        dataset.prepare(eval_config=EvalConfig(protocol="invalid_protocol"))  # type: ignore[arg-type]
 
 
 def test_ratio_split_with_chronological_order_and_per_user_groups() -> None:
@@ -34,7 +77,7 @@ def test_ratio_split_with_chronological_order_and_per_user_groups() -> None:
                 test_ratio=0.25,
             )
         )
-    ).prepare(eval_config=_labeled_eval_config())
+    ).prepare(eval_config=labeled_eval_config())
 
     columns = [USER_ID, ITEM_ID, TIMESTAMP, LABEL]
     assert _rows(prepared.get_train_dataset(), columns) == [
@@ -53,7 +96,7 @@ def test_ratio_split_with_chronological_order_and_per_user_groups() -> None:
     ]
 
 
-def test_ratio_split_uses_all_three_ratios() -> None:
+def test_ratio_split_uses_all_three_ratios_and_largest_remainder() -> None:
     prepared = StubRankingDataset(
         StubRankingDatasetConfig(
             split=SplitConfig(
@@ -65,15 +108,71 @@ def test_ratio_split_uses_all_three_ratios() -> None:
                 test_ratio=1,
             )
         )
-    ).prepare(eval_config=_labeled_eval_config())
+    ).prepare(eval_config=labeled_eval_config())
 
     assert prepared.get_train_dataset().frame[ITEM_ID].tolist() == [0, 4, 1, 5]
     assert prepared.get_eval_dataset("valid").frame[ITEM_ID].tolist() == [2, 6]
     assert prepared.get_eval_dataset("test").frame[ITEM_ID].tolist() == [3, 7]
 
+    # 5 interactions split 0.5 / 0.25 / 0.25 -> expected [2.5, 1.25, 1.25] -> largest remainder gives [3, 1, 1].
+    five_rows = pd.DataFrame(
+        [{USER_ID: 0, ITEM_ID: i, TIMESTAMP: i + 1, LABEL: 1.0} for i in range(5)]
+    )
+    five_ds = _make_custom_dataset(
+        ParsedData(interactions=five_rows),
+        SplitConfig(strategy="ratio", order="chronological", per_user=False, train_ratio=0.5, valid_ratio=0.25, test_ratio=0.25),
+    ).prepare(eval_config=labeled_eval_config())
+    assert (
+        len(five_ds.get_train_dataset()),
+        len(five_ds.get_eval_dataset("valid")),
+        len(five_ds.get_eval_dataset("test")),
+    ) == (3, 1, 1)
 
-def test_random_per_user_split_is_deterministic_for_same_seed() -> None:
-    split = SplitConfig(
+
+def test_chronological_sort_reorders_unsorted_timestamps_and_remaps_string_ids() -> None:
+    unsorted = pd.DataFrame(
+        [
+            {USER_ID: "u_b", ITEM_ID: "i_late", TIMESTAMP: 30, LABEL: 1.0},
+            {USER_ID: "u_b", ITEM_ID: "i_early", TIMESTAMP: 10, LABEL: 1.0},
+            {USER_ID: "u_b", ITEM_ID: "i_mid", TIMESTAMP: 20, LABEL: 1.0},
+        ]
+    )
+    prepared = _make_custom_dataset(
+        ParsedData(interactions=unsorted, user_table=None, item_table=None),
+        SplitConfig(strategy="leave_one_out", order="chronological", per_user=True, valid_holdout_num=1, test_holdout_num=1),
+    ).prepare(eval_config=labeled_eval_config())
+
+    assert prepared.get_num_users() == 1
+    assert prepared.get_num_items() == 3
+    assert prepared.get_interactions()[TIMESTAMP].tolist() == [10, 20, 30]
+    assert prepared.get_train_dataset().frame[TIMESTAMP].tolist() == [10]
+    assert prepared.get_eval_dataset("valid").frame[TIMESTAMP].tolist() == [20]
+    assert prepared.get_eval_dataset("test").frame[TIMESTAMP].tolist() == [30]
+
+
+def test_leave_one_out_clamps_small_users() -> None:
+    interactions = pd.DataFrame(
+        [
+            {USER_ID: 0, ITEM_ID: 0, TIMESTAMP: 1, LABEL: 1.0},
+            {USER_ID: 1, ITEM_ID: 1, TIMESTAMP: 1, LABEL: 1.0},
+            {USER_ID: 1, ITEM_ID: 2, TIMESTAMP: 2, LABEL: 1.0},
+        ]
+    )
+    prepared = _make_custom_dataset(
+        ParsedData(interactions=interactions),
+        SplitConfig(strategy="leave_one_out", order="chronological", per_user=True, valid_holdout_num=1, test_holdout_num=1),
+    ).prepare(eval_config=labeled_eval_config())
+
+    assert len(prepared.get_train_dataset()) == 0
+    assert prepared.get_eval_dataset("valid").frame[[USER_ID, ITEM_ID]].to_dict("records") == [{USER_ID: 1, ITEM_ID: 1}]
+    assert prepared.get_eval_dataset("test").frame[[USER_ID, ITEM_ID]].to_dict("records") == [
+        {USER_ID: 0, ITEM_ID: 0},
+        {USER_ID: 1, ITEM_ID: 2},
+    ]
+
+
+def test_random_per_user_split_is_deterministic_and_seed_sensitive() -> None:
+    split_a = SplitConfig(
         strategy="ratio",
         order="random",
         per_user=True,
@@ -82,12 +181,55 @@ def test_random_per_user_split_is_deterministic_for_same_seed() -> None:
         test_ratio=0.25,
         seed=17,
     )
-    prepared_a = StubRankingDataset(StubRankingDatasetConfig(split=split)).prepare(eval_config=_labeled_eval_config())
-    prepared_b = StubRankingDataset(StubRankingDatasetConfig(split=split)).prepare(eval_config=_labeled_eval_config())
+    prepared_a = StubRankingDataset(StubRankingDatasetConfig(split=split_a)).prepare(eval_config=labeled_eval_config())
+    prepared_b = StubRankingDataset(StubRankingDatasetConfig(split=split_a)).prepare(eval_config=labeled_eval_config())
 
     assert prepared_a.get_train_dataset().frame.equals(prepared_b.get_train_dataset().frame)
     assert prepared_a.get_eval_dataset("valid").frame.equals(prepared_b.get_eval_dataset("valid").frame)
     assert prepared_a.get_eval_dataset("test").frame.equals(prepared_b.get_eval_dataset("test").frame)
+
+    other_order_found = False
+    for alt_seed in range(18, 40):
+        split_alt = SplitConfig(
+            strategy="ratio",
+            order="random",
+            per_user=True,
+            train_ratio=0.5,
+            valid_ratio=0.25,
+            test_ratio=0.25,
+            seed=alt_seed,
+        )
+        prepared_alt = StubRankingDataset(StubRankingDatasetConfig(split=split_alt)).prepare(eval_config=labeled_eval_config())
+        assert sorted(prepared_alt.get_interactions()[ITEM_ID].tolist()) == list(range(8))
+        if not prepared_alt.get_train_dataset().frame.equals(prepared_a.get_train_dataset().frame):
+            other_order_found = True
+            break
+    assert other_order_found
+
+
+def test_retrieval_prepare_filters_non_positive_labels_and_keeps_null_labels() -> None:
+    interactions = pd.DataFrame(
+        [
+            {USER_ID: 0, ITEM_ID: 0, TIMESTAMP: 1, LABEL: 1.0},
+            {USER_ID: 0, ITEM_ID: 1, TIMESTAMP: 2, LABEL: 0.0},
+            {USER_ID: 0, ITEM_ID: 2, TIMESTAMP: 3, LABEL: None},
+            {USER_ID: 0, ITEM_ID: 3, TIMESTAMP: 4, LABEL: -1.0},
+            {USER_ID: 0, ITEM_ID: 4, TIMESTAMP: 5, LABEL: 1.0},
+        ]
+    )
+    prepared = _make_custom_dataset(
+        ParsedData(interactions=interactions),
+        SplitConfig(strategy="leave_one_out", order="chronological", per_user=True, valid_holdout_num=2, test_holdout_num=1),
+    ).prepare(eval_config=full_eval_config())
+
+    # Valid slice has items 2 (label=None -> kept) and 3 (label=-1 -> filtered).
+    # Train slice has item 0 (label=1 -> seen) and item 1 (label=0 -> excluded from seen history).
+    assert _rows(prepared.get_eval_dataset("valid"), [USER_ID, ITEM_ID, SEEN_ITEM_IDS]) == [
+        {USER_ID: 0, ITEM_ID: 2, SEEN_ITEM_IDS: (0,)},
+    ]
+    assert _rows(prepared.get_eval_dataset("test"), [USER_ID, ITEM_ID, SEEN_ITEM_IDS]) == [
+        {USER_ID: 0, ITEM_ID: 4, SEEN_ITEM_IDS: (0, 2)},
+    ]
 
 
 def test_retrieval_prepare_builds_request_level_eval_records() -> None:
@@ -101,7 +243,7 @@ def test_retrieval_prepare_builds_request_level_eval_records() -> None:
                 test_holdout_num=1,
             )
         )
-    ).prepare(eval_config=_full_eval_config())
+    ).prepare(eval_config=full_eval_config())
 
     assert _rows(prepared.get_train_dataset(), [USER_ID, ITEM_ID, TIMESTAMP, LABEL]) == [
         {USER_ID: 0, ITEM_ID: 0, TIMESTAMP: 1, LABEL: 1.0},
@@ -130,7 +272,7 @@ def test_retrieval_prepare_expands_seen_history_within_split() -> None:
                 test_holdout_num=1,
             )
         )
-    ).prepare(eval_config=_full_eval_config())
+    ).prepare(eval_config=full_eval_config())
 
     assert _rows(prepared.get_eval_dataset("valid"), [USER_ID, ITEM_ID, TIMESTAMP, LABEL, SEEN_ITEM_IDS]) == [
         {USER_ID: 0, ITEM_ID: 1, TIMESTAMP: 2, LABEL: 1.0, SEEN_ITEM_IDS: (0,)},
@@ -171,7 +313,7 @@ def test_retrieval_eval_frame_keeps_first_seen_unique_histories() -> None:
 
 
 def test_prepared_dataset_exposes_runtime_views() -> None:
-    prepared = StubRankingDataset(StubRankingDatasetConfig()).prepare(eval_config=_labeled_eval_config())
+    prepared = StubRankingDataset(StubRankingDatasetConfig()).prepare(eval_config=labeled_eval_config())
 
     train_dataset = prepared.get_train_dataset()
     valid_dataset = prepared.get_eval_dataset("valid")
@@ -187,11 +329,31 @@ def test_prepared_dataset_exposes_runtime_views() -> None:
     assert interactions.loc[0, ITEM_ID] == 0
 
 
-def test_sampled_candidates_are_equal_width_and_allow_zero_item_id() -> None:
-    prepared = StubDataset(StubDatasetConfig()).prepare(eval_config=EvalConfig(protocol="sampled", neg_sampling_num=2))
-    candidates = prepared.get_eval_dataset("test").frame[CANDIDATE_ITEM_IDS].tolist()
+def test_sampled_candidates_preserve_invariants_determinism_and_zero_item_id() -> None:
+    cfg = sampled_eval_config(neg_sampling_num=2, candidate_seed=42)
+    prepared_a = StubDataset(StubDatasetConfig()).prepare(eval_config=cfg)
+    prepared_b = StubDataset(StubDatasetConfig()).prepare(eval_config=cfg)
+    frame_a = prepared_a.get_eval_dataset("test").frame
+    candidates_a = frame_a[CANDIDATE_ITEM_IDS].tolist()
+    candidates_b = prepared_b.get_eval_dataset("test").frame[CANDIDATE_ITEM_IDS].tolist()
 
-    assert all(isinstance(values, tuple) for values in candidates)
-    assert [len(values) for values in candidates] == [3, 3]
-    assert any(0 in values for values in candidates)
-    assert candidates == [(3, 4, 5), (7, 4, 0)]
+    assert candidates_a == candidates_b
+    targets = frame_a[ITEM_ID].tolist()
+    for target, row in zip(targets, candidates_a):
+        assert isinstance(row, tuple)
+        assert len(row) == 3
+        assert row[0] == target
+        assert len(set(row)) == 3
+        assert all(0 <= item_id < prepared_a.get_num_items() for item_id in row)
+
+    # Verify item_id=0 is eligible as a sampled negative (not skipped as padding).
+    saw_zero = any(
+        0 in row[1:]
+        for seed in range(20)
+        for row in StubDataset(StubDatasetConfig())
+        .prepare(eval_config=sampled_eval_config(neg_sampling_num=2, candidate_seed=seed))
+        .get_eval_dataset("test")
+        .frame[CANDIDATE_ITEM_IDS]
+        .tolist()
+    )
+    assert saw_zero

@@ -4,11 +4,12 @@ import dataclasses
 from pathlib import Path
 
 import pytest
+import torch
 
 from recbole3.logger import TrainingLogger, _format_scalar, _is_main_process, _is_nested_container
-
-
-# ── helpers ──────────────────────────────────────────────────────────────────
+from recbole3.model.base import BaseModel, ModelConfig
+from recbole3.trainer import Trainer
+from tests.stubs import StubDataset, StubDatasetConfig, StubTrainerConfig, full_eval_config
 
 
 @dataclasses.dataclass
@@ -21,161 +22,168 @@ class _MockConfig:
 
 
 class _MockModel:
-    def __init__(self):
+    def __init__(self) -> None:
         self.config = _MockConfig()
 
     def parameters(self):
-        import torch
-
         return iter([torch.ones(1000, requires_grad=True), torch.ones(2000, requires_grad=False)])
 
 
 class _MockPreparedData:
-    def __init__(self):
+    def __init__(self) -> None:
         self.config = _MockConfig(name="test_dataset")
 
     @property
-    def task(self):
+    def task(self) -> str:
         return "retrieval"
 
-    def get_num_users(self):
+    def get_num_users(self) -> int:
         return 10000
 
-    def get_num_items(self):
+    def get_num_items(self) -> int:
         return 50000
 
     def get_train_dataset(self):
-        return list(range(400000))
+        return range(400000)
 
     def get_eval_dataset(self, _split: str):
-        return list(range(10000))
+        return range(10000)
+
+
+class _LazyInitModel(BaseModel):
+    def __init__(self, config: ModelConfig) -> None:
+        super().__init__(config)
+        self.weight: torch.nn.Parameter | None = None
+
+    def ensure_initialized(self, prepared_data) -> None:
+        if self.weight is None:
+            self.weight = torch.nn.Parameter(torch.ones(int(prepared_data.get_num_items())))
+
+    def build_train_collator(self, prepared_data):
+        raise NotImplementedError
+
+    def build_eval_collator(self, prepared_data):
+        raise NotImplementedError
+
+    def forward(self, batch):
+        raise NotImplementedError
+
+    def compute_loss(self, batch, outputs):
+        raise NotImplementedError
 
 
 def _read_log(log_dir: Path) -> str:
     files = list(log_dir.glob("*.log"))
     assert len(files) == 1
-    return files[0].read_text()
+    return files[0].read_text(encoding="utf-8")
 
 
 # ── unit: helpers ────────────────────────────────────────────────────────────
 
 
-class TestFormatScalar:
-    def test_bool(self):
-        assert _format_scalar(True) == "true"
-        assert _format_scalar(False) == "false"
-
-    def test_float(self):
-        assert "0.1" in _format_scalar(0.1)
-
-    def test_regular(self):
-        assert _format_scalar(42) == "42"
-        assert _format_scalar("hello") == "hello"
-
-
-class TestIsNestedContainer:
-    def test_dict(self):
-        assert _is_nested_container({"a": 1}) is True
-
-    def test_list(self):
-        assert _is_nested_container([1, 2]) is True
-
-    def test_tuple(self):
-        assert _is_nested_container((1, 2)) is True
-
-    def test_string_is_not_nested(self):
-        assert _is_nested_container("abc") is False
-
-    def test_scalar_is_not_nested(self):
-        assert _is_nested_container(42) is False
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (True, "true"),
+        (False, "false"),
+        (0.1, "0.1"),
+        (42, "42"),
+        ("hello", "hello"),
+    ],
+)
+def test_format_scalar(value: object, expected: str) -> None:
+    assert _format_scalar(value) == expected
 
 
-class TestIsMainProcess:
-    def test_default(self, monkeypatch):
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ({"a": 1}, True),
+        ([1, 2], True),
+        ((1, 2), True),
+        ("abc", False),
+        (42, False),
+    ],
+)
+def test_is_nested_container(value: object, expected: bool) -> None:
+    assert _is_nested_container(value) is expected
+
+
+@pytest.mark.parametrize(
+    ("rank_value", "expected"),
+    [
+        (None, True),
+        ("0", True),
+        ("-1", True),
+        ("1", False),
+    ],
+)
+def test_is_main_process(monkeypatch: pytest.MonkeyPatch, rank_value: str | None, expected: bool) -> None:
+    if rank_value is None:
         monkeypatch.delenv("RANK", raising=False)
-        assert _is_main_process() is True
-
-    def test_rank_zero(self, monkeypatch):
-        monkeypatch.setenv("RANK", "0")
-        assert _is_main_process() is True
-
-    def test_rank_minus_one(self, monkeypatch):
-        monkeypatch.setenv("RANK", "-1")
-        assert _is_main_process() is True
-
-    def test_rank_one_skips(self, monkeypatch):
-        monkeypatch.setenv("RANK", "1")
-        assert _is_main_process() is False
+    else:
+        monkeypatch.setenv("RANK", rank_value)
+    assert _is_main_process() is expected
 
 
-# ── integration: file creation ───────────────────────────────────────────────
+# ── integration: file creation & lifecycle ───────────────────────────────────
 
 
 class TestLoggerFileCreation:
-    def test_creates_log_directory_and_file(self, tmp_path: Path):
-        logger = TrainingLogger(str(tmp_path), "model_a", "dataset_a", "")
-        log_dir = tmp_path / "logs"
-        assert log_dir.exists()
-        assert log_dir.is_dir()
-        files = list(log_dir.glob("*.log"))
-        assert len(files) == 1
-        assert "model_a" in files[0].name
-        assert "dataset_a" in files[0].name
-        logger.close()
-
-    def test_filename_contains_model_dataset_timestamp(self, tmp_path: Path):
+    def test_creates_log_directory_filename_and_header(self, tmp_path: Path) -> None:
         logger = TrainingLogger(str(tmp_path), "hstu", "ml-1m", "Music")
-        log_dir = tmp_path / "logs"
-        files = list(log_dir.glob("*.log"))
-        name = files[0].name
-        assert name.startswith("hstu_ml-1m_Music_")
-        assert name.endswith(".log")
-        # timestamp portion: YYYYMMDD_HHMMSS
-        ts = name[len("hstu_ml-1m_Music_"): -len(".log")]
-        assert len(ts) == 15
-        assert "_" in ts
-        logger.close()
+        try:
+            log_dir = tmp_path / "logs"
+            files = list(log_dir.glob("*.log"))
+            assert len(files) == 1
+            name = files[0].name
+            assert name.startswith("hstu_ml-1m_Music_")
+            assert name.endswith(".log")
+            ts = name[len("hstu_ml-1m_Music_") : -len(".log")]
+            assert len(ts) == 15 and ts[8] == "_"
+        finally:
+            logger.close()
 
-    def test_writes_header(self, tmp_path: Path):
-        logger = TrainingLogger(str(tmp_path), "m", "d", "")
-        logger.close()
         text = _read_log(tmp_path / "logs")
         assert "RecBole3.0 Training Log" in text
-        assert "Model: m" in text
-        assert "Dataset: d" in text
+        assert "Model: hstu" in text
+        assert "Dataset: ml-1m" in text
         assert "Started:" in text
+        assert "Run completed:" in text
+        assert "total:" in text
 
-    def test_output_dir_none_uses_dot(self, monkeypatch, tmp_path: Path):
+    def test_close_is_idempotent(self, tmp_path: Path) -> None:
+        logger = TrainingLogger(str(tmp_path), "m", "d", "")
+        logger.close()
+        logger.close()
+        text = _read_log(tmp_path / "logs")
+        assert text.count("Run completed:") == 1
+
+    def test_trainer_setup_logger_output_dir_none_uses_cwd(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
         monkeypatch.chdir(tmp_path)
-        logger = TrainingLogger(".", "m", "d", "")
-        logger.close()
-        assert (tmp_path / "logs").exists()
+        prepared = StubDataset(StubDatasetConfig()).prepare(eval_config=full_eval_config())
+        model = _LazyInitModel(ModelConfig(name="lazy_model"))
+        trainer = Trainer(StubTrainerConfig())
+        trainer._setup_logger(model, prepared, output_dir=None)
+        try:
+            assert (tmp_path / "logs").is_dir()
+        finally:
+            trainer._logger.close()
 
-
-# ── integration: config logging ──────────────────────────────────────────────
-
-
-class TestLoggerConfig:
-    def test_logs_dataclass_config(self, tmp_path: Path):
-        logger = TrainingLogger(str(tmp_path), "m", "d", "")
-        logger.log_config("Trainer", _MockConfig())
-        logger.close()
         text = _read_log(tmp_path / "logs")
-        assert "Config: Trainer" in text
-        assert "hidden_dim: 128" in text
-        assert "num_layers: 3" in text
-        assert "dropout: 0.1" in text
-        assert "use_bias: true" in text
+        assert "Name:         lazy_model" in text
+        assert f"Params:       {prepared.get_num_items():,}" in text
 
-    def test_logs_dict_config(self, tmp_path: Path):
-        logger = TrainingLogger(str(tmp_path), "m", "d", "")
-        logger.log_config("Custom", {"lr": 0.01, "batch_size": 64})
-        logger.close()
-        text = _read_log(tmp_path / "logs")
-        assert "lr: 0.01" in text
-        assert "batch_size: 64" in text
 
-    def test_logs_nested_dataclass(self, tmp_path: Path):
+# ── integration: config, model, dataset info ─────────────────────────────────
+
+
+class TestLoggerMetadata:
+    def test_logs_dataclass_dict_and_nested_configs(self, tmp_path: Path) -> None:
         @dataclasses.dataclass
         class Inner:
             value: float = 1.0
@@ -186,23 +194,25 @@ class TestLoggerConfig:
             outer_name: str = "test"
 
         logger = TrainingLogger(str(tmp_path), "m", "d", "")
-        logger.log_config("Nested", Outer())
-        logger.close()
+        try:
+            logger.log_config("Trainer", _MockConfig())
+            logger.log_config("Custom", {"lr": 0.01, "batch_size": 64})
+            logger.log_config("Nested", Outer())
+        finally:
+            logger.close()
+
         text = _read_log(tmp_path / "logs")
+        assert "Config: Trainer" in text
+        assert "hidden_dim: 128" in text
+        assert "dropout: 0.1" in text
+        assert "use_bias: true" in text
+        assert "lr: 0.01" in text
+        assert "batch_size: 64" in text
         assert "inner:" in text
         assert "value: 1" in text
         assert "outer_name: test" in text
 
-
-# ── integration: model info ──────────────────────────────────────────────────
-
-
-class TestEnsureInitialized:
-    """Tests for the BaseModel.ensure_initialized hook."""
-
-    def test_base_model_noop(self):
-        from recbole3.model.base import BaseModel, ModelConfig
-
+    def test_ensure_initialized_base_noop_and_lazy_model_logging(self, tmp_path: Path) -> None:
         class _NoOpModel(BaseModel):
             def build_train_collator(self, prepared_data):
                 raise NotImplementedError
@@ -216,58 +226,38 @@ class TestEnsureInitialized:
             def compute_loss(self, batch, outputs):
                 raise NotImplementedError
 
-        model = _NoOpModel(ModelConfig(name="test"))
-        model.ensure_initialized(None)  # should not raise
+        _NoOpModel(ModelConfig(name="noop")).ensure_initialized(None)
 
-    def test_hstu_overrides_and_is_idempotent(self, tmp_path: Path):
-        pytest.importorskip("fbgemm_gpu")
-        from recbole3.model.hstu.config import HSTUConfig
-        from recbole3.model.hstu.model import HSTUModel
+        lazy = _LazyInitModel(ModelConfig(name="lazy"))
+        assert sum(p.numel() for p in lazy.parameters()) == 0
+        lazy.ensure_initialized(_MockPreparedData())
+        params_before = sum(p.numel() for p in lazy.parameters())
+        assert params_before == 50000
+        lazy.ensure_initialized(_MockPreparedData())
+        assert sum(p.numel() for p in lazy.parameters()) == params_before
 
-        model = HSTUModel(HSTUConfig(name="hstu", history_max_length=10))
-        assert model._num_items is None
-
-        # First call triggers init
-        model.ensure_initialized(_MockPreparedData())
-        assert model._num_items == 50000
-        assert model._item_embeddings is not None
-        params_before = sum(p.numel() for p in model.parameters())
-
-        # Second call is idempotent, keeps same params
-        model.ensure_initialized(_MockPreparedData())
-        params_after = sum(p.numel() for p in model.parameters())
-        assert params_after == params_before
-
-        # Verify logger now sees parameters
-        logger = TrainingLogger(str(tmp_path), "hstu", "test_dataset", "")
-        logger.log_model_info(model)
-        logger.close()
+        logger = TrainingLogger(str(tmp_path), "lazy", "test_dataset", "")
+        try:
+            logger.log_model_info(lazy)
+        finally:
+            logger.close()
         text = _read_log(tmp_path / "logs")
-        assert "Name:         hstu" in text
-        assert f"Params:       {params_before:,}" in text
+        assert "Name:         lazy" in text
+        assert "Params:       50,000" in text
 
-
-class TestLoggerModelInfo:
-    def test_logs_model_info(self, tmp_path: Path):
+    def test_logs_model_and_dataset_info(self, tmp_path: Path) -> None:
         logger = TrainingLogger(str(tmp_path), "m", "d", "")
-        logger.log_model_info(_MockModel())
-        logger.close()
+        try:
+            logger.log_model_info(_MockModel())
+            logger.log_dataset_info(_MockPreparedData())
+        finally:
+            logger.close()
+
         text = _read_log(tmp_path / "logs")
         assert "Name:         test_model" in text
         assert "Class:        _MockModel" in text
         assert "Params:       3,000" in text
-        assert "Trainable:" in text
-
-
-# ── integration: dataset info ────────────────────────────────────────────────
-
-
-class TestLoggerDatasetInfo:
-    def test_logs_dataset_info(self, tmp_path: Path):
-        logger = TrainingLogger(str(tmp_path), "m", "d", "")
-        logger.log_dataset_info(_MockPreparedData())
-        logger.close()
-        text = _read_log(tmp_path / "logs")
+        assert "Trainable:    1,000" in text
         assert "Name:         test_dataset" in text
         assert "Task:         retrieval" in text
         assert "Users:        10,000" in text
@@ -277,206 +267,94 @@ class TestLoggerDatasetInfo:
         assert "Test:         10,000 records" in text
 
 
-# ── integration: epoch logging ───────────────────────────────────────────────
+# ── integration: epoch / validation / results / DDP guard ────────────────────
 
 
-class TestLoggerEpoch:
-    def test_logs_epoch_row(self, tmp_path: Path):
+class TestLoggerTrainingEvents:
+    def test_logs_epoch_row_and_none_placeholders(self, tmp_path: Path) -> None:
         logger = TrainingLogger(str(tmp_path), "m", "d", "")
-        logger.log_epoch(1, 10, 0.123456, 1000, 12.34, lr=0.001)
-        logger.close()
+        try:
+            logger.log_epoch(1, 10, 0.123456, 1000, 12.34, lr=0.001)
+            logger.log_epoch(2, 10, None, 500, 3.0)
+        finally:
+            logger.close()
+
+        lines = _read_log(tmp_path / "logs").splitlines()
+        epoch1_line = next(line for line in lines if "1/10" in line)
+        epoch2_line = next(line for line in lines if "2/10" in line)
+        assert epoch1_line.split() == ["1/10", "0.123456", "12.34", "1000", "0.001000"]
+        assert epoch2_line.split() == ["2/10", "-", "3.00", "500", "-"]
+
+    def test_extra_fields_follow_first_epoch_schema(self, tmp_path: Path) -> None:
+        logger_with = TrainingLogger(str(tmp_path / "with"), "m", "d", "")
+        try:
+            logger_with.log_epoch(1, 10, 1.0, 100, 1.0, lr=0.001, recon_loss=0.5, quant_loss=0.1)
+            logger_with.log_epoch(2, 10, 0.9, 100, 0.9, lr=0.0009, recon_loss=0.4, quant_loss=0.08)
+        finally:
+            logger_with.close()
+        text_with = _read_log(tmp_path / "with" / "logs")
+        assert "recon_loss" in text_with and "quant_loss" in text_with
+
+        logger_drop = TrainingLogger(str(tmp_path / "drop"), "m", "d", "")
+        try:
+            logger_drop.log_epoch(1, 10, 1.0, 100, 1.0, lr=0.001)
+            logger_drop.log_epoch(2, 10, 0.9, 100, 0.9, lr=0.0009, recon_loss=0.4)
+        finally:
+            logger_drop.close()
+        assert "recon_loss" not in _read_log(tmp_path / "drop" / "logs")
+
+    def test_logs_validation_best_early_stopping_test_and_summary(self, tmp_path: Path) -> None:
+        logger = TrainingLogger(str(tmp_path), "hstu", "amazon2023_retrieval", "Musical_Instruments")
+        try:
+            logger.log_config("Trainer", _MockConfig(name="trainer_cfg"))
+            logger.log_model_info(_MockModel())
+            logger.log_dataset_info(_MockPreparedData())
+            logger.log_epoch(1, 3, 2.345678, 1000, 12.34, lr=0.001)
+            logger.log_validation(1, {"ndcg@10": 0.1234, "recall@10": 0.2345})
+            logger.log_validation(2, {})
+            logger.log_best(1, "ndcg@10", 0.2012)
+            logger.log_early_stopping(stopped=True, epoch=2, patience=1)
+            logger.log_early_stopping(stopped=False, epoch=3, patience=5)
+            logger.log_test(
+                {
+                    "split": "test",
+                    "protocol": "retrieval",
+                    "metrics": {"ndcg@10": 0.1987, "recall@10": 0.3456},
+                }
+            )
+            logger.log_summary(stopped_early=False, total_epochs=3, best_epoch=None, total_time=36.11)
+        finally:
+            logger.close()
+
         text = _read_log(tmp_path / "logs")
-        assert "1/10" in text
-        assert "0.123456" in text
-        assert "12.34" in text
-        assert "1000" in text
-        assert "0.001000" in text
-
-    def test_epoch_with_none_loss(self, tmp_path: Path):
-        logger = TrainingLogger(str(tmp_path), "m", "d", "")
-        logger.log_epoch(1, 5, None, 500, 3.0)
-        logger.close()
-        text = _read_log(tmp_path / "logs")
-        assert "-" in text  # placeholder for None
-
-    def test_extra_fields_from_first_epoch_determine_columns(self, tmp_path: Path):
-        logger = TrainingLogger(str(tmp_path), "m", "d", "")
-        logger.log_epoch(1, 10, 1.0, 100, 1.0, lr=0.001, recon_loss=0.5, quant_loss=0.1)
-        logger.log_epoch(2, 10, 0.9, 100, 0.9, lr=0.0009, recon_loss=0.4, quant_loss=0.08)
-        logger.close()
-        text = _read_log(tmp_path / "logs")
-        assert "recon_loss" in text
-        assert "quant_loss" in text
-
-    def test_extra_fields_not_in_first_epoch_are_dropped(self, tmp_path: Path):
-        """Extra kwargs in later epochs are ignored if not present in epoch 1."""
-        logger = TrainingLogger(str(tmp_path), "m", "d", "")
-        logger.log_epoch(1, 10, 1.0, 100, 1.0, lr=0.001)
-        logger.log_epoch(2, 10, 0.9, 100, 0.9, lr=0.0009, recon_loss=0.4)
-        logger.close()
-        text = _read_log(tmp_path / "logs")
-        assert "recon_loss" not in text
-
-
-# ── integration: validation logging ──────────────────────────────────────────
-
-
-class TestLoggerValidation:
-    def test_logs_validation_metrics(self, tmp_path: Path):
-        logger = TrainingLogger(str(tmp_path), "m", "d", "")
-        logger.log_epoch(1, 10, 0.5, 100, 1.0, lr=0.001)
-        logger.log_validation(1, {"ndcg@10": 0.1234, "recall@10": 0.2345})
-        logger.close()
-        text = _read_log(tmp_path / "logs")
-        assert "Valid epoch 1:" in text
-        assert "ndcg@10=0.123400" in text
-        assert "recall@10=0.234500" in text
-
-    def test_empty_metrics(self, tmp_path: Path):
-        logger = TrainingLogger(str(tmp_path), "m", "d", "")
-        logger.log_epoch(1, 10, 0.5, 100, 1.0, lr=0.001)
-        logger.log_validation(1, {})
-        logger.close()
-        text = _read_log(tmp_path / "logs")
-        # should not crash; "{}" expected
-        assert "Valid epoch 1: {}" in text
-
-
-# ── integration: best / early-stop / test / summary ──────────────────────────
-
-
-class TestLoggerBest:
-    def test_logs_best_epoch(self, tmp_path: Path):
-        logger = TrainingLogger(str(tmp_path), "m", "d", "")
-        logger.log_best(8, "ndcg@10", 0.2012)
-        logger.close()
-        text = _read_log(tmp_path / "logs")
-        assert "Best: epoch 8" in text
-        assert "ndcg@10=0.201200" in text
-
-
-class TestLoggerEarlyStopping:
-    def test_stopped_true(self, tmp_path: Path):
-        logger = TrainingLogger(str(tmp_path), "m", "d", "")
-        logger.log_early_stopping(stopped=True, epoch=5, patience=3)
-        logger.close()
-        text = _read_log(tmp_path / "logs")
-        assert "Early stopping triggered" in text
-        assert "epoch 5" in text
-
-    def test_stopped_false(self, tmp_path: Path):
-        logger = TrainingLogger(str(tmp_path), "m", "d", "")
-        logger.log_early_stopping(stopped=False, epoch=10, patience=5)
-        logger.close()
-        text = _read_log(tmp_path / "logs")
+        assert "Valid epoch 1: ndcg@10=0.123400  recall@10=0.234500" in text
+        assert "Valid epoch 2: {}" in text
+        assert "Best: epoch 1  ndcg@10=0.201200" in text
+        assert "Early stopping triggered at epoch 2" in text
         assert "Training completed" in text
-
-
-class TestLoggerTestResults:
-    def test_logs_test_results(self, tmp_path: Path):
-        logger = TrainingLogger(str(tmp_path), "m", "d", "")
-        logger.log_test({
-            "split": "test",
-            "protocol": "retrieval",
-            "metrics": {"ndcg@10": 0.1987, "recall@10": 0.3456},
-        })
-        logger.close()
-        text = _read_log(tmp_path / "logs")
-        assert "TEST RESULTS" in text
         assert "Protocol:     retrieval" in text
         assert "ndcg@10:      0.198700" in text
         assert "recall@10:    0.345600" in text
-
-
-class TestLoggerSummary:
-    def test_logs_summary(self, tmp_path: Path):
-        logger = TrainingLogger(str(tmp_path), "m", "d", "")
-        logger.log_summary(stopped_early=False, total_epochs=10, best_epoch=8, total_time=95.43)
-        logger.close()
-        text = _read_log(tmp_path / "logs")
-        assert "Total epochs:   10" in text
-        assert "Best epoch:     8" in text
+        assert "Total epochs:   3" in text
+        assert "Best epoch:     N/A" in text
         assert "Stopped early:  False" in text
+        assert text.index("RecBole3.0") < text.index("Config: Trainer") < text.index("--- Epochs") < text.index("TEST RESULTS") < text.index("Run completed:")
 
-
-class TestLoggerFooter:
-    def test_close_writes_footer(self, tmp_path: Path):
-        logger = TrainingLogger(str(tmp_path), "m", "d", "")
-        logger.close()
-        text = _read_log(tmp_path / "logs")
-        assert "Run completed:" in text
-        assert "total:" in text
-
-
-# ── integration: DDP guard ───────────────────────────────────────────────────
-
-
-class TestLoggerDDPGuard:
-    def test_non_main_process_writes_nothing(self, monkeypatch, tmp_path: Path):
+    def test_non_main_process_writes_nothing(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         monkeypatch.setenv("RANK", "1")
         logger = TrainingLogger(str(tmp_path), "m", "d", "")
-        logger.log_config("Trainer", _MockConfig())
-        logger.log_model_info(_MockModel())
-        logger.log_dataset_info(_MockPreparedData())
-        logger.log_epoch(1, 10, 0.5, 100, 1.0, lr=0.001)
-        logger.log_validation(1, {"ndcg@10": 0.1})
-        logger.log_best(1, "ndcg@10", 0.1)
-        logger.log_early_stopping(stopped=False, epoch=10, patience=5)
-        logger.log_test({"split": "test", "protocol": "full", "metrics": {}})
-        logger.log_summary(stopped_early=False, total_epochs=10, best_epoch=1, total_time=1.0)
-        logger.close()
+        try:
+            logger.log_config("Trainer", _MockConfig())
+            logger.log_model_info(_MockModel())
+            logger.log_dataset_info(_MockPreparedData())
+            logger.log_epoch(1, 10, 0.5, 100, 1.0, lr=0.001)
+            logger.log_validation(1, {"ndcg@10": 0.1})
+            logger.log_best(1, "ndcg@10", 0.1)
+            logger.log_early_stopping(stopped=False, epoch=10, patience=5)
+            logger.log_test({"split": "test", "protocol": "full", "metrics": {}})
+            logger.log_summary(stopped_early=False, total_epochs=10, best_epoch=1, total_time=1.0)
+        finally:
+            logger.close()
 
         log_dir = tmp_path / "logs"
         assert not log_dir.exists() or len(list(log_dir.glob("*.log"))) == 0
-
-
-# ── integration: full log file ───────────────────────────────────────────────
-
-
-class TestFullLogFile:
-    def test_full_log_output(self, tmp_path: Path):
-        logger = TrainingLogger(str(tmp_path), "hstu", "amazon2023_retrieval", "Musical_Instruments")
-        logger.log_config("Trainer", _MockConfig(name="trainer_cfg"))
-        logger.log_config("Model", _MockConfig())
-        logger.log_config("Dataset", _MockConfig(name="amazon2023_retrieval"))
-        logger.log_model_info(_MockModel())
-        logger.log_dataset_info(_MockPreparedData())
-
-        logger.log_epoch(1, 3, 2.345678, 1000, 12.34, lr=0.001)
-        logger.log_validation(1, {"ndcg@10": 0.1234, "recall@10": 0.2345})
-        logger.log_epoch(2, 3, 1.987654, 1000, 11.87, lr=0.00099)
-        logger.log_validation(2, {"ndcg@10": 0.1567, "recall@10": 0.2891})
-        logger.log_epoch(3, 3, 1.654321, 1000, 11.90, lr=0.00098)
-        logger.log_validation(3, {"ndcg@10": 0.1890, "recall@10": 0.3120})
-
-        logger.log_best(3, "ndcg@10", 0.1890)
-        logger.log_early_stopping(stopped=False, epoch=3, patience=5)
-        logger.log_test({
-            "split": "test",
-            "protocol": "retrieval",
-            "metrics": {"ndcg@10": 0.1850, "recall@10": 0.3080},
-        })
-        logger.log_summary(stopped_early=False, total_epochs=3, best_epoch=3, total_time=36.11)
-        logger.close()
-
-        text = _read_log(tmp_path / "logs")
-
-        # Structural integrity
-        assert text.count("====") >= 6  # header, sections, footer rules
-        assert "RecBole3.0 Training Log" in text
-        assert "Config: Trainer" in text
-        assert "Config: Model" in text
-        assert "Config: Dataset" in text
-        assert "--- Model " in text
-        assert "--- Dataset " in text
-        assert "--- Epochs " in text
-        assert "TEST RESULTS" in text
-
-        # Ordering: header before configs, epochs before test, test before footer
-        header_pos = text.index("RecBole3.0")
-        config_pos = text.index("Config: Trainer")
-        epochs_pos = text.index("--- Epochs")
-        test_pos = text.index("TEST RESULTS")
-        footer_pos = text.index("Run completed:")
-
-        assert header_pos < config_pos < epochs_pos < test_pos < footer_pos

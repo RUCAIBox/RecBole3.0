@@ -4,7 +4,6 @@ import json
 import pickle
 from pathlib import Path
 
-import pandas as pd
 import numpy as np
 import torch
 
@@ -72,20 +71,34 @@ def test_lrurec_collators_use_left_padding_and_original_ids(tmp_path: Path) -> N
     assert eval_batch[LRU_INPUT_IDS].tolist() == [[4, 5, 6], [2, 3, 4]]
 
 
-def test_lrurec_model_shapes_and_padding_class(tmp_path: Path) -> None:
+def test_lrurec_model_forward_backward_exclusion_and_sampled_predict(tmp_path: Path) -> None:
     prepared = _prepared_data(tmp_path, _write_dataset(tmp_path))
     model = LRURecModel(LRURecConfig(history_max_length=3, hidden_size=8, num_blocks=1, dropout=0.0, attention_dropout=0.0))
     batch = model.build_train_collator(prepared)(prepared.get_train_dataset().frame)
     outputs = model.forward(batch)
     assert outputs["logits"].shape == (2, 3, 8)
-    assert torch.isfinite(model.compute_loss(batch, outputs))
-    predictions = model.predict(
-        {LRU_INPUT_IDS: batch[LRU_INPUT_IDS]},
-        k=3,
-        exclude_item_ids=torch.tensor([[2, 3], [1, 2]]),
-        exclude_mask=torch.ones((2, 2), dtype=torch.bool),
-    )
+    loss = model.compute_loss(batch, outputs)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.parameters())
+
+    model.eval()
+    with torch.no_grad():
+        predictions = model.predict(
+            {LRU_INPUT_IDS: batch[LRU_INPUT_IDS]},
+            k=3,
+            exclude_item_ids=torch.tensor([[2, 3], [1, 2]]),
+            exclude_mask=torch.ones((2, 2), dtype=torch.bool),
+        )
+        candidates = torch.tensor([[0, 4, 5, 6], [0, 3, 4, 5]], dtype=torch.long)
+        sampled = model.predict({LRU_INPUT_IDS: batch[LRU_INPUT_IDS]}, k=2, candidate_item_ids=candidates)
+
     assert predictions.shape == (2, 3)
+    assert set(predictions[0].tolist()).isdisjoint({2, 3})
+    assert set(predictions[1].tolist()).isdisjoint({1, 2})
+    assert sampled.shape == (2, 2)
+    assert set(sampled[0].tolist()) <= {0, 4, 5, 6}
+    assert set(sampled[1].tolist()) <= {0, 3, 4, 5}
 
 
 def test_lrurec_is_registered() -> None:
@@ -98,14 +111,30 @@ def test_lrurec_batch_average_metrics_match_source_equal_batch_weighting() -> No
     predictions = np.tile(np.arange(100, 150, dtype=np.int64), (18, 1))
     predictions[:16, 0] = labels[:16]
 
-    overall, batch_average = LRURecTrainer._compute_metric_views(
-        predictions,
-        labels,
-        batch_size=16,
-    )
-
+    overall, batch_average = LRURecTrainer._compute_metric_views(predictions, labels, batch_size=16)
     assert overall["recall@10"] == 16 / 18
     assert batch_average["recall@10"] == 0.5
+
+
+def test_lrurec_trainer_one_epoch_fit_and_export_smoke(tmp_path: Path) -> None:
+    prepared = _prepared_data(tmp_path, _write_dataset(tmp_path, num_items=60))
+    model = LRURecModel(LRURecConfig(history_max_length=3, hidden_size=8, num_blocks=1, dropout=0.0, attention_dropout=0.0))
+    cfg = LRURecTrainerConfig(
+        batch_size=2,
+        shuffle=False,
+        pin_memory=False,
+        max_epochs=1,
+        validation_interval_steps=1,
+        candidate_topk=3,
+        save_full_score_matrix=False,
+        monitor="recall@10",
+    )
+    out_dir = tmp_path / "fit_smoke"
+    result = LRURecTrainer(cfg).run(model, prepared, output_dir=out_dir)
+    assert len(result["fit"]["train_history"]) == 1
+    assert (out_dir / "retrieved.pkl").exists()
+    assert (out_dir / "stage1_metrics.json").exists()
+    assert "recall@10" in result["test"]["metrics"]
 
 
 class _ExportOnlyLRURecTrainer(LRURecTrainer):
@@ -133,7 +162,6 @@ def _run_export_with_exclude_history(tmp_path: Path, *, exclude_history: bool) -
     model = LRURecModel(LRURecConfig(history_max_length=3, hidden_size=8, num_blocks=1, dropout=0.0, attention_dropout=0.0))
 
     def fixed_scores(batch):
-        # Items 3, 4, and 5 are in user 1's valid history after H=3 truncation.
         score = torch.arange(61, dtype=torch.float32, device=batch[LRU_INPUT_IDS].device)
         score[0] = -1e9
         score[3:6] = torch.tensor([101.0, 102.0, 103.0], device=score.device)
@@ -159,10 +187,7 @@ def test_lrurec_final_export_honors_exclude_history_and_records_effective_settin
     assert not ({3, 4, 5} & set(filtered["val_candidate_ids"][0]))
     assert "val_probs" not in unfiltered and "test_probs" not in unfiltered
 
-    for expected, retrieved, metrics in (
-        (False, unfiltered, unfiltered_metrics),
-        (True, filtered, filtered_metrics),
-    ):
+    for expected, retrieved, metrics in ((False, unfiltered, unfiltered_metrics), (True, filtered, filtered_metrics)):
         assert retrieved["export_config"] == {
             "history_max_length": 3,
             "exclude_history": expected,

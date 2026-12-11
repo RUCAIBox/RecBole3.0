@@ -9,12 +9,12 @@ from recbole3.dataset.cache import DatasetCache
 from recbole3.dataset.parser import ParsedData
 
 
-def test_frame_cache_round_trips_jsonl_dataframe(tmp_path: Path) -> None:
+def test_frame_cache_round_trips_jsonl_unicode_and_date_strings(tmp_path: Path) -> None:
     cache = DatasetCache(tmp_path)
     frame = pd.DataFrame(
         [
-            {"user_id": "u1", "item_id": "A", "timestamp": 1, "text": "Alpha Pi"},
-            {"user_id": "u2", "item_id": "B", "timestamp": 2, "text": "Bravo"},
+            {"user_id": "u1", "item_id": "A", "date_str": "2024-01-02", "text": "Alpha π 日本語"},
+            {"user_id": "u2", "item_id": "B", "date_str": "2024-12-31", "text": "Bravo"},
         ]
     )
 
@@ -22,9 +22,10 @@ def test_frame_cache_round_trips_jsonl_dataframe(tmp_path: Path) -> None:
 
     loaded = cache.read_frame("nested/interactions.jsonl", required=True)
     pd.testing.assert_frame_equal(loaded, frame)
+    assert loaded["date_str"].tolist() == ["2024-01-02", "2024-12-31"]
 
 
-def test_empty_and_none_frames_are_cached_as_empty_tables(tmp_path: Path) -> None:
+def test_empty_none_and_invalid_frame_writes(tmp_path: Path) -> None:
     cache = DatasetCache(tmp_path)
 
     cache.write_frame("empty.jsonl", pd.DataFrame(columns=["user_id"]))
@@ -32,6 +33,9 @@ def test_empty_and_none_frames_are_cached_as_empty_tables(tmp_path: Path) -> Non
 
     assert cache.read_frame("empty.jsonl").empty
     assert cache.read_frame("none.jsonl").empty
+
+    with pytest.raises(TypeError, match="pandas DataFrame or None"):
+        cache.write_frame("bad.jsonl", [{"a": 1}])  # type: ignore[arg-type]
 
 
 def test_missing_required_frame_raises_with_description(tmp_path: Path) -> None:
@@ -61,7 +65,7 @@ def test_get_or_create_frame_reuses_cache_unless_forced(tmp_path: Path) -> None:
     assert calls == 2
 
 
-def test_parsed_data_cache_round_trips_standard_tables(tmp_path: Path) -> None:
+def test_parsed_data_cache_round_trips_and_validates_partial_presence(tmp_path: Path) -> None:
     cache = DatasetCache(tmp_path)
     parsed = ParsedData(
         interactions=pd.DataFrame([{"user_id": "u1", "item_id": "A"}]),
@@ -70,8 +74,14 @@ def test_parsed_data_cache_round_trips_standard_tables(tmp_path: Path) -> None:
     )
 
     assert not cache.parsed_exists()
-    cache.write_parsed(parsed)
+    with pytest.raises(FileNotFoundError, match="Parsed interactions cache"):
+        cache.read_parsed()
 
+    # Partial cache (missing users.jsonl / items.jsonl) is not considered complete.
+    cache.write_frame("interactions.jsonl", parsed.interactions)
+    assert not cache.parsed_exists()
+
+    cache.write_parsed(parsed)
     assert cache.parsed_exists()
     loaded = cache.read_parsed()
     pd.testing.assert_frame_equal(loaded.interactions, parsed.interactions)

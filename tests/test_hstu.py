@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -9,19 +10,25 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from recbole3.dataset import ITEM_ID, LABEL, SEEN_ITEM_IDS, TIMESTAMP, USER_ID, BaseDatasetParser, ParsedData, SplitConfig, BaseTaskDataset
+from recbole3.dataset import (
+    BaseDatasetParser,
+    BaseTaskDataset,
+    ITEM_ID,
+    LABEL,
+    ParsedData,
+    SEEN_ITEM_IDS,
+    SplitConfig,
+    TIMESTAMP,
+    USER_ID,
+)
 from recbole3.dataset.base import DatasetConfig
-from recbole3.evaluation import EvalConfig, MetricSpec
 from recbole3.model import HISTORY_ITEM_IDS, HISTORY_TIMESTAMPS, HSTUConfig, HSTUModel, HSTUModelDataset, get_model_spec
 from recbole3.model.hstu.config import HSTU_PADDING_ITEM_ID
 from recbole3.model.hstu.data import HSTUEvalCollator, HSTUTrainCollator
+from recbole3.model.hstu.model import RelativeBucketedTimeAndPositionBasedBias
 from recbole3.run import compose_config, run_experiment
 from recbole3.trainer import Trainer, TrainerConfig
-from tests.test_helpers import StubDataset, StubDatasetConfig, ensure_stub_tables
-
-
-def _full_eval_config() -> EvalConfig:
-    return EvalConfig(protocol="full")
+from tests.stubs import StubDataset, StubDatasetConfig, full_eval_config, write_hydra_stub_configs
 
 
 @dataclass(slots=True)
@@ -57,8 +64,19 @@ class MissingTimestampDataset(BaseTaskDataset):
     parser_cls = MissingTimestampParser
 
 
+def _block_fbgemm_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_import_module = importlib.import_module
+
+    def fake_import_module(name: str, package: str | None = None):
+        if name == "fbgemm_gpu":
+            raise ImportError("No module named 'fbgemm_gpu'")
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", fake_import_module)
+
+
 def test_hstu_model_dataset_builds_histories_with_timestamps_across_splits() -> None:
-    prepared = StubDataset(StubDatasetConfig()).prepare(eval_config=_full_eval_config())
+    prepared = StubDataset(StubDatasetConfig()).prepare(eval_config=full_eval_config())
 
     hstu_data = HSTUModelDataset.from_task_dataset(
         prepared,
@@ -83,14 +101,14 @@ def test_hstu_model_dataset_builds_histories_with_timestamps_across_splits() -> 
 
 
 def test_hstu_model_dataset_rejects_missing_timestamps() -> None:
-    prepared = MissingTimestampDataset(MissingTimestampDatasetConfig()).prepare(eval_config=_full_eval_config())
+    prepared = MissingTimestampDataset(MissingTimestampDatasetConfig()).prepare(eval_config=full_eval_config())
 
     with pytest.raises(ValueError, match="timestamp"):
         HSTUModelDataset.from_task_dataset(prepared, model_config=HSTUConfig(history_max_length=2))
 
 
 def test_hstu_collators_pad_history_sequences() -> None:
-    prepared = StubDataset(StubDatasetConfig()).prepare(eval_config=_full_eval_config())
+    prepared = StubDataset(StubDatasetConfig()).prepare(eval_config=full_eval_config())
     hstu_data = HSTUModelDataset.from_task_dataset(prepared, model_config=HSTUConfig(history_max_length=2))
     train_records = hstu_data.get_train_dataset().frame.reset_index(drop=True)
     eval_records = hstu_data.get_eval_dataset("test").frame
@@ -115,12 +133,40 @@ def test_hstu_model_registration_and_retrieval_trainer_registration_exist() -> N
     assert model_spec.trainer_config_cls is TrainerConfig
 
 
-def test_hstu_model_requires_fbgemm_gpu_dependency() -> None:
+def test_hstu_model_requires_fbgemm_gpu_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
+    _block_fbgemm_gpu(monkeypatch)
     with pytest.raises(RuntimeError, match="fbgemm-gpu"):
         HSTUModel(HSTUConfig())
 
 
-def test_hstu_predict_supports_sampled_and_full_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_hstu_ensure_initialized_is_idempotent_and_guards_num_items(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(HSTUModel, "_require_runtime_support", lambda self: None)
+    prepared = StubDataset(StubDatasetConfig()).prepare(eval_config=full_eval_config())
+    model = HSTUModel(
+        HSTUConfig(
+            history_max_length=2,
+            embedding_dim=8,
+            num_layers=1,
+            num_heads=1,
+            attention_dim=4,
+            linear_hidden_dim=4,
+            num_time_buckets=8,
+        )
+    )
+    assert sum(p.numel() for p in model.parameters()) == 0
+
+    model.ensure_initialized(prepared)
+    param_count = sum(p.numel() for p in model.parameters())
+    assert param_count > 0
+
+    model.ensure_initialized(prepared)
+    assert sum(p.numel() for p in model.parameters()) == param_count
+
+    with pytest.raises(ValueError, match="num_items="):
+        model._ensure_initialized(prepared.get_num_items() + 1)
+
+
+def test_hstu_predict_supports_sampled_full_and_normalized_scoring(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(HSTUModel, "_require_runtime_support", lambda self: None)
     model = HSTUModel(HSTUConfig(history_max_length=2, normalize_embeddings=False, temperature=1.0))
     model._num_items = 5
@@ -161,10 +207,13 @@ def test_hstu_predict_supports_sampled_and_full_modes(monkeypatch: pytest.Monkey
     assert sampled_pred.tolist() == [[1, 2], [3, 4]]
     assert full_pred.tolist() == [[2, 3], [4, 1]]
 
+    # With L2 normalization, unit-aligned item 2 ([3, 0] -> [1, 0]) outranks item 1 ([4, 1]).
+    model.config.normalize_embeddings = True
+    normalized_pred = model.predict(batch, k=2, candidate_item_ids=torch.tensor([[0, 1, 2], [0, 3, 4]], dtype=torch.long))
+    assert normalized_pred.tolist() == [[2, 1], [4, 3]]
 
-def test_hstu_compute_loss_uses_ar_sampled_softmax_with_item_zero_and_collision_mask(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+
+def test_hstu_compute_loss_supports_sampled_and_full_softmax(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(HSTUModel, "_require_runtime_support", lambda self: None)
     model = HSTUModel(HSTUConfig(history_max_length=2, normalize_embeddings=False, temperature=1.0, num_negatives=3))
     model._num_items = 3
@@ -208,7 +257,7 @@ def test_hstu_compute_loss_uses_ar_sampled_softmax_with_item_zero_and_collision_
         dtype=torch.float32,
     )
 
-    loss = model.compute_loss(batch, {"sequence_embeddings": sequence_embeddings})
+    sampled_loss = model.compute_loss(batch, {"sequence_embeddings": sequence_embeddings})
 
     flat_prediction_embeddings = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]], dtype=torch.float32)
     positive_item_ids = torch.tensor([1, 2, 0], dtype=torch.long)
@@ -216,12 +265,31 @@ def test_hstu_compute_loss_uses_ar_sampled_softmax_with_item_zero_and_collision_
     positive_logits = torch.sum(flat_prediction_embeddings * real_item_embeddings[positive_item_ids], dim=1)
     negative_logits = torch.einsum("bd,bkd->bk", flat_prediction_embeddings, real_item_embeddings[negative_item_ids])
     negative_logits = negative_logits.masked_fill(negative_item_ids == positive_item_ids.unsqueeze(1), -5e4)
-    expected = F.cross_entropy(
+    expected_sampled = F.cross_entropy(
         torch.cat([positive_logits.unsqueeze(1), negative_logits], dim=1),
         torch.zeros(3, dtype=torch.long),
     )
-    assert torch.isfinite(loss)
-    assert loss.item() == pytest.approx(expected.item())
+    assert torch.isfinite(sampled_loss)
+    assert sampled_loss.item() == pytest.approx(expected_sampled.item())
+
+    # Full-softmax mode (num_negatives <= 0) scores against all real item embeddings.
+    model.config.num_negatives = -1
+    full_loss = model.compute_loss(batch, {"sequence_embeddings": sequence_embeddings})
+    expected_full = F.cross_entropy(flat_prediction_embeddings @ real_item_embeddings.T, positive_item_ids)
+    assert torch.isfinite(full_loss)
+    assert full_loss.item() == pytest.approx(expected_full.item())
+
+
+def test_hstu_relative_bias_shapes_and_length_guard() -> None:
+    bias = RelativeBucketedTimeAndPositionBasedBias(max_sequence_length=4, num_time_buckets=8)
+    timestamps = torch.tensor([[1.0, 10.0, 100.0], [5.0, 5.0, 50.0]], dtype=torch.float32)
+
+    out = bias(timestamps)
+    assert out.shape == (2, 3, 3)
+    assert torch.isfinite(out).all()
+
+    with pytest.raises(ValueError, match="max_sequence_length"):
+        bias(torch.zeros((1, 5), dtype=torch.float32))
 
 
 def test_hstu_eval_encode_uses_query_timestamp_without_target_item(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -280,28 +348,17 @@ def test_hstu_eval_encode_uses_query_timestamp_without_target_item(monkeypatch: 
     assert user_embeddings.tolist() == [[3.0, 4.0]]
 
 
-def test_run_experiment_with_hstu_fails_fast_without_fbgemm_gpu(tmp_path: Path) -> None:
-    ensure_stub_tables()
-    config_dir = tmp_path / "configs"
-    (config_dir / "dataset").mkdir(parents=True)
-    (config_dir / "model").mkdir(parents=True)
-
-    (config_dir / "config.yaml").write_text(
-        "\n".join(
-            [
-                "defaults:",
-                "  - dataset: stub_dataset",
-                "  - model: hstu",
-                "  - _self_",
-                "runtime:",
-                "  device: cpu",
-                f"  output_dir: {(tmp_path / 'outputs').as_posix()}",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    (config_dir / "dataset" / "stub_dataset.yaml").write_text(
-        "\n".join(
+def test_run_experiment_with_hstu_fails_fast_without_fbgemm_gpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stub_tables: None,
+) -> None:
+    _block_fbgemm_gpu(monkeypatch)
+    config_dir = write_hydra_stub_configs(
+        tmp_path,
+        dataset_name="stub_dataset",
+        model_name="hstu",
+        dataset_yaml="\n".join(
             [
                 "name: stub_dataset",
                 f"processed_dir: {(tmp_path / 'processed').as_posix()}",
@@ -313,10 +370,7 @@ def test_run_experiment_with_hstu_fails_fast_without_fbgemm_gpu(tmp_path: Path) 
                 "  test_holdout_num: 1",
             ]
         ),
-        encoding="utf-8",
-    )
-    (config_dir / "model" / "hstu.yaml").write_text(
-        "\n".join(
+        model_yaml="\n".join(
             [
                 "# @package _global_",
                 "",
@@ -347,8 +401,45 @@ def test_run_experiment_with_hstu_fails_fast_without_fbgemm_gpu(tmp_path: Path) 
                 "        ks: [3]",
             ]
         ),
-        encoding="utf-8",
     )
 
     with pytest.raises(RuntimeError, match="fbgemm-gpu"):
         run_experiment(compose_config(config_dir=config_dir))
+
+
+def test_hstu_real_fbgemm_forward_loss_backward_and_predict() -> None:
+    pytest.importorskip("fbgemm_gpu")
+    required_ops = ("asynchronous_complete_cumsum", "dense_to_jagged", "jagged_to_padded_dense")
+    if not hasattr(torch.ops, "fbgemm") or any(not hasattr(torch.ops.fbgemm, op) for op in required_ops):
+        pytest.skip("Required torch.ops.fbgemm jagged operators are unavailable.")
+
+    prepared = StubDataset(StubDatasetConfig()).prepare(eval_config=full_eval_config())
+    hstu_data = HSTUModelDataset.from_task_dataset(prepared, model_config=HSTUConfig(history_max_length=2))
+    model = HSTUModel(
+        HSTUConfig(
+            history_max_length=2,
+            embedding_dim=8,
+            num_layers=1,
+            num_heads=2,
+            attention_dim=4,
+            linear_hidden_dim=4,
+            linear_dropout_rate=0.0,
+            attn_dropout_rate=0.0,
+            num_negatives=-1,
+            num_time_buckets=8,
+        )
+    )
+    train_collator = model.build_train_collator(hstu_data)
+    eval_collator = model.build_eval_collator(hstu_data)
+
+    train_batch = train_collator(hstu_data.get_train_dataset().frame.reset_index(drop=True))
+    outputs = model.forward(train_batch)
+    loss = model.compute_loss(train_batch, outputs)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert any(p.grad is not None for p in model.parameters() if p.requires_grad)
+
+    model.eval()
+    eval_batch = eval_collator(hstu_data.get_eval_dataset("test").frame)
+    preds = model.predict(eval_batch, k=3)
+    assert preds.shape == (2, 3)
