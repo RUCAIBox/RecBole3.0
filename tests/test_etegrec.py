@@ -29,11 +29,7 @@ from recbole3.model.etegrec.pretrain_trainer import ETEGRecRQVAEPretrainTrainer,
 from recbole3.run import compose_config
 from recbole3.tools.generate_etegrec_cf_hstu import _resolve_output_path
 from recbole3.trainer import CheckpointConfig, EarlyStoppingConfig, Trainer
-from tests.test_helpers import StubDataset, StubDatasetConfig
-
-
-def full_eval_config() -> EvalConfig:
-    return EvalConfig(protocol="full")
+from tests.stubs import StubDataset, StubDatasetConfig, full_eval_config
 
 
 def _require_transformers():

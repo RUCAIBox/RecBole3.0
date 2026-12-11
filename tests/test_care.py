@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from recbole3.config import instantiate_dataclass
-from recbole3.evaluation import EvalConfig, MetricSpec
+from recbole3.evaluation import MetricSpec
 from recbole3.model import (
     CAREConfig,
     CAREModelDataset,
@@ -20,11 +20,7 @@ from recbole3.model import (
 )
 from recbole3.run import compose_config
 from recbole3.trainer import CheckpointConfig, EarlyStoppingConfig, OptimizerConfig
-from tests.test_helpers import StubDataset, StubDatasetConfig
-
-
-def full_eval_config(*, exclude_history: bool = False, metrics: tuple[MetricSpec, ...] = ()) -> EvalConfig:
-    return EvalConfig(protocol="full", exclude_history=exclude_history, metrics=metrics)
+from tests.stubs import StubDataset, StubDatasetConfig, full_eval_config
 
 
 def _require_transformers_v4() -> Any:

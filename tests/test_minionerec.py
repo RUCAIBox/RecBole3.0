@@ -9,15 +9,13 @@ import torch
 from omegaconf import OmegaConf
 
 from recbole3.dataset import ITEM_ID, LABEL, SEEN_ITEM_IDS, USER_ID
-from recbole3.evaluation import EvalConfig
-from recbole3.model.rqvae.trainer import RQVAETrainer
 from recbole3.model.minionerec.config import MiniOneRecConfig
 from recbole3.model.minionerec.data import (
     MINIONEREC_SEQREC_INSTRUCTION,
     MiniOneRecSIDCodec,
     MiniOneRecSFTDataset,
-    build_minionerec_rl_datasets,
     build_item_alignment_examples,
+    build_minionerec_rl_datasets,
     build_sequence_sft_examples,
     load_minionerec_sid_codec,
 )
@@ -37,8 +35,9 @@ from recbole3.model.minionerec.trainer import (
     MiniOneRecTrainer,
     _select_generated_item_ids,
 )
+from recbole3.model.rqvae.trainer import RQVAETrainer
 from recbole3.run import run_experiment
-from tests.test_helpers import StubDataset, StubDatasetConfig, ensure_stub_tables
+from tests.stubs import StubDataset, StubDatasetConfig, full_eval_config
 
 
 class FakeTokenizer:
@@ -61,7 +60,7 @@ class FakeTokenizer:
         return Tokenized(self.encode(text))
 
 
-def _sid_file(tmp_path, num_items: int = 8) -> str:
+def _sid_file(tmp_path: Path, num_items: int = 8) -> str:
     path = tmp_path / "item.index.json"
     payload = {str(item_id): [f"<1_{item_id}>", f"<2_{item_id}>", f"<3_{item_id}>"] for item_id in range(num_items)}
     path.write_text(json.dumps(payload), encoding="utf-8")
@@ -69,104 +68,105 @@ def _sid_file(tmp_path, num_items: int = 8) -> str:
 
 
 def _prepared_stub_dataset():
-    return StubDataset(StubDatasetConfig()).prepare(eval_config=EvalConfig(protocol="full"))
+    return StubDataset(StubDatasetConfig()).prepare(eval_config=full_eval_config())
 
 
-def test_minionerec_sid_codec_concatenates_original_tokens(tmp_path) -> None:
+def test_minionerec_sid_codec_and_remapping(tmp_path: Path) -> None:
     codec = MiniOneRecSIDCodec.from_file(_sid_file(tmp_path), num_items=8)
-
     assert codec.item_sid(3) == "<1_3><2_3><3_3>"
     assert codec.decode_sid("<1_3><2_3><3_3>") == 3
     assert "<2_7>" in codec.all_tokens
 
-
-def test_minionerec_sid_codec_remaps_raw_source_item_ids(tmp_path) -> None:
     prepared = _prepared_stub_dataset()
     prepared._item_id_map = {100 + item_id: item_id for item_id in range(prepared.get_num_items())}
-    path = tmp_path / "raw.index.json"
-    payload = {str(100 + item_id): [f"<a_{item_id}>", f"<b_{item_id}>"] for item_id in range(prepared.get_num_items())}
-    path.write_text(json.dumps(payload), encoding="utf-8")
-    config = MiniOneRecConfig(sid_file=str(path), sid_file_item_id_space="raw")
-
-    codec = load_minionerec_sid_codec(config, prepared)
-
-    assert codec.item_sid(3) == "<a_3><b_3>"
-    assert codec.decode_sid("<a_3><b_3>") == 3
+    raw_path = tmp_path / "raw.index.json"
+    raw_path.write_text(
+        json.dumps({str(100 + i): [f"<a_{i}>", f"<b_{i}>"] for i in range(prepared.get_num_items())}),
+        encoding="utf-8",
+    )
+    raw_codec = load_minionerec_sid_codec(MiniOneRecConfig(sid_file=str(raw_path), sid_file_item_id_space="raw"), prepared)
+    assert raw_codec.item_sid(3) == "<a_3><b_3>" and raw_codec.decode_sid("<a_3><b_3>") == 3
 
 
-def test_minionerec_sid_codec_rejects_duplicate_sids_by_default(tmp_path) -> None:
-    path = tmp_path / "duplicate.index.json"
-    path.write_text(
+def test_minionerec_sid_codec_duplicate_handling_and_rqvae_export(tmp_path: Path) -> None:
+    dup_path = tmp_path / "duplicate.index.json"
+    dup_path.write_text(
         json.dumps({"0": ["<a_0>", "<b_0>"], "1": ["<a_0>", "<b_0>"], "2": ["<a_2>", "<b_2>"]}),
         encoding="utf-8",
     )
-
     with pytest.raises(ValueError, match="duplicate SID strings"):
-        MiniOneRecSIDCodec.from_file(str(path), num_items=3)
+        MiniOneRecSIDCodec.from_file(str(dup_path), num_items=3)
 
-
-def test_minionerec_sid_codec_can_keep_duplicate_sid_aliases_when_explicit(tmp_path) -> None:
-    path = tmp_path / "duplicate.index.json"
-    path.write_text(
-        json.dumps({"0": ["<a_0>", "<b_0>"], "1": ["<a_0>", "<b_0>"], "2": ["<a_2>", "<b_2>"]}),
-        encoding="utf-8",
-    )
-    codec = MiniOneRecSIDCodec.from_file(str(path), num_items=3, allow_duplicate_sid_aliases=True)
-
+    codec = MiniOneRecSIDCodec.from_file(str(dup_path), num_items=3, allow_duplicate_sid_aliases=True)
     assert codec.decode_sid("<a_0><b_0>") == 0
     assert codec.decode_sid_candidates("<a_0><b_0>") == (0, 1)
+    preds, stats = _select_generated_item_ids(["<a_0><b_0>"], codec, excluded={0}, k=2)
+    assert preds == [1, -1]
+    assert stats["valid_generations"] == 1 and stats["selected_generations"] == 1
 
-    predictions, stats = _select_generated_item_ids(["<a_0><b_0>"], codec, excluded={0}, k=2)
-
-    assert predictions == [1, -1]
-    assert stats["valid_generations"] == 1
-    assert stats["selected_generations"] == 1
-
-
-def test_rqvae_minionerec_index_output_loads_as_minionerec_sid_codec(tmp_path) -> None:
+    # RQVAE MiniOneRec index export loads cleanly.
     prepared = _prepared_stub_dataset()
     payload = RQVAETrainer._to_minionerec_index_json(
         {"0": [1, 2, 3], "1": [1, 2, 3], "2": [4, 5, 6], "3": [7, 8, 9]},
         token_prefixes=("a", "b", "c", "d"),
         token_offset=0,
     )
-    path = tmp_path / "item.index.json"
-    path.write_text(json.dumps(payload), encoding="utf-8")
+    idx_path = tmp_path / "rqvae.index.json"
+    idx_path.write_text(json.dumps(payload), encoding="utf-8")
+    exported_codec = load_minionerec_sid_codec(
+        MiniOneRecConfig(sid_file=str(idx_path), require_complete_sid_file=False),
+        prepared,
+    )
+    assert exported_codec.item_sid(0) == "<a_1><b_2><c_3><d_1>"
+    assert exported_codec.item_sid(1) == "<a_1><b_2><c_3><d_2>"
+    assert exported_codec.decode_sid("<a_4><b_5><c_6>") == 2
 
-    codec = load_minionerec_sid_codec(MiniOneRecConfig(sid_file=str(path), require_complete_sid_file=False), prepared)
 
-    assert codec.item_sid(0) == "<a_1><b_2><c_3><d_1>"
-    assert codec.item_sid(1) == "<a_1><b_2><c_3><d_2>"
-    assert codec.decode_sid("<a_4><b_5><c_6>") == 2
-
-
-def test_minionerec_prefix_constraint_allows_only_valid_sid_continuations() -> None:
+def test_minionerec_prefix_constraint_multi_step_multi_beam_and_forced_eos() -> None:
     tokenizer = FakeTokenizer()
-    semantic_id = "<1_2><2_2><3_2>"
+    sid_a = "<1_2><2_2><3_2>"
+    sid_b = "<1_3><2_3><3_3>"
     prefix_allowed_tokens_fn, prefix_token_count = build_minionerec_prefix_allowed_tokens(
         tokenizer,
-        (semantic_id,),
+        (sid_a, sid_b),
         base_model="toy-model",
         prefix_token_count=4,
     )
-    token_ids = tokenizer(f"### Response:\n{semantic_id}\n").input_ids + [tokenizer.eos_token_id]
-    vocab_size = max(max(token_ids) + 1, tokenizer.eos_token_id + 1, 128)
+    toks_a = tokenizer(f"### Response:\n{sid_a}\n").input_ids + [tokenizer.eos_token_id]
+    toks_b = tokenizer(f"### Response:\n{sid_b}\n").input_ids + [tokenizer.eos_token_id]
+    vocab_size = max(max(toks_a + toks_b) + 1, tokenizer.eos_token_id + 1, 128)
 
-    assert prefix_allowed_tokens_fn(0, token_ids[:prefix_token_count]) == [token_ids[prefix_token_count]]
-    assert prefix_allowed_tokens_fn(0, [999, 998, 997]) == []
-
+    # Step 0 (_count == 0) + Steps 1..2 (_count >= 1) with num_beams == 2.
     processor = MiniOneRecConstrainedLogitsProcessor(
         prefix_allowed_tokens_fn,
-        num_beams=1,
+        num_beams=2,
         prefix_token_count=prefix_token_count,
         eos_token_id=tokenizer.eos_token_id,
     )
-    scores = torch.zeros((1, vocab_size), dtype=torch.float32)
-    processed = processor(torch.tensor([token_ids[:prefix_token_count]], dtype=torch.long), scores)
+    scores = torch.zeros((2, vocab_size), dtype=torch.float32)
 
-    assert torch.isfinite(processed[0]).nonzero(as_tuple=True)[0].tolist() == [token_ids[prefix_token_count]]
-    assert processor.stats()["constraint_valid_prefix_checks"] == 1
+    # Step 0: shared prefix -> allowed tokens are the first token after prefix_token_count of sid_a / sid_b.
+    step0_in = torch.tensor([toks_a[:prefix_token_count], toks_b[:prefix_token_count]], dtype=torch.long)
+    step0_out = processor(step0_in, scores)
+    expected_step0 = sorted({toks_a[prefix_token_count], toks_b[prefix_token_count]})
+    assert torch.isfinite(step0_out[0]).nonzero(as_tuple=True)[0].tolist() == expected_step0
+    assert torch.isfinite(step0_out[1]).nonzero(as_tuple=True)[0].tolist() == expected_step0
 
+    # Step 1 (_count == 1): beams advance along sid_a and sid_b; suffix slice is [-1:].
+    step1_in = torch.tensor([toks_a[: prefix_token_count + 1], toks_b[: prefix_token_count + 1]], dtype=torch.long)
+    step1_out = processor(step1_in, scores)
+    assert toks_a[prefix_token_count + 1] in torch.isfinite(step1_out[0]).nonzero(as_tuple=True)[0].tolist()
+    assert toks_b[prefix_token_count + 1] in torch.isfinite(step1_out[1]).nonzero(as_tuple=True)[0].tolist()
+
+    # Step 2 (_count == 2): suffix slice is [-2:] -> disambiguates further along each beam.
+    step2_in = torch.tensor([toks_a[: prefix_token_count + 2], toks_b[: prefix_token_count + 2]], dtype=torch.long)
+    step2_out = processor(step2_in, scores)
+    assert toks_a[prefix_token_count + 2] in torch.isfinite(step2_out[0]).nonzero(as_tuple=True)[0].tolist()
+    assert toks_b[prefix_token_count + 2] in torch.isfinite(step2_out[1]).nonzero(as_tuple=True)[0].tolist()
+    assert processor.stats()["constraint_valid_prefix_checks"] == 6
+    assert processor.stats()["constraint_forced_eos_count"] == 0
+
+    # Invalid prefix warns and forces EOS.
     invalid_processor = MiniOneRecConstrainedLogitsProcessor(
         prefix_allowed_tokens_fn,
         num_beams=1,
@@ -174,198 +174,132 @@ def test_minionerec_prefix_constraint_allows_only_valid_sid_continuations() -> N
         eos_token_id=tokenizer.eos_token_id,
     )
     with pytest.warns(RuntimeWarning, match="No valid MiniOneRec tokens"):
-        invalid_processed = invalid_processor(torch.tensor([[999, 998, 997, 996]], dtype=torch.long), scores)
-
-    assert torch.isfinite(invalid_processed[0]).nonzero(as_tuple=True)[0].tolist() == [tokenizer.eos_token_id]
+        invalid_out = invalid_processor(
+            torch.tensor([[999, 998, 997, 996]], dtype=torch.long),
+            torch.zeros((1, vocab_size), dtype=torch.float32),
+        )
+    assert torch.isfinite(invalid_out[0]).nonzero(as_tuple=True)[0].tolist() == [tokenizer.eos_token_id]
     assert invalid_processor.stats()["constraint_forced_eos_count"] == 1
 
 
-def test_minionerec_sequence_examples_use_original_prompt_semantics(tmp_path) -> None:
+def test_minionerec_sft_examples_alignment_and_label_masking(tmp_path: Path) -> None:
     prepared = _prepared_stub_dataset()
     config = MiniOneRecConfig(sid_file=_sid_file(tmp_path), history_max_length=2)
     codec = MiniOneRecSIDCodec.from_file(config.sid_file, num_items=prepared.get_num_items())
 
-    train_examples = build_sequence_sft_examples(config, codec, prepared, split="train", eval_prompt=False)
-    valid_examples = build_sequence_sft_examples(config, codec, prepared, split="valid", eval_prompt=True)
-
-    assert train_examples[0]["input"] == (
+    train_ex = build_sequence_sft_examples(config, codec, prepared, split="train", eval_prompt=False)
+    valid_ex = build_sequence_sft_examples(config, codec, prepared, split="valid", eval_prompt=True)
+    assert train_ex[0]["input"] == (
         "The user has interacted with items <1_0><2_0><3_0> in chronological order. "
         "Can you predict the next possible item that the user may expect?"
     )
-    assert train_examples[0]["output"] == "<1_1><2_1><3_1>\n"
-    assert valid_examples[0]["input"] == (
+    assert train_ex[0]["output"] == "<1_1><2_1><3_1>\n"
+    assert valid_ex[0]["input"] == (
         "Can you predict the next possible item the user may expect, "
         "given the following chronological interaction history: <1_0><2_0><3_0>, <1_1><2_1><3_1>"
     )
-    assert valid_examples[0]["target_item_id"] == 2
+    assert valid_ex[0]["target_item_id"] == 2
 
+    align = build_item_alignment_examples(config, codec, prepared)
+    assert {"input": "Which item has the title: Alpha Quest?", "output": "<1_0><2_0><3_0>\n"} in align
+    assert {"input": 'What is the title of item "<1_0><2_0><3_0>"?', "output": "Alpha Quest\n"} in align
 
-def test_minionerec_item_alignment_examples_use_item_titles(tmp_path) -> None:
-    prepared = _prepared_stub_dataset()
-    config = MiniOneRecConfig(sid_file=_sid_file(tmp_path))
-    codec = MiniOneRecSIDCodec.from_file(config.sid_file, num_items=prepared.get_num_items())
-
-    examples = build_item_alignment_examples(config, codec, prepared)
-
-    assert {"input": "Which item has the title: Alpha Quest?", "output": "<1_0><2_0><3_0>\n"} in examples
-    assert {"input": 'What is the title of item "<1_0><2_0><3_0>"?', "output": "Alpha Quest\n"} in examples
-
-
-def test_minionerec_sft_dataset_masks_prompt_tokens() -> None:
-    dataset = MiniOneRecSFTDataset(
+    row = MiniOneRecSFTDataset(
         [{"input": "history prompt", "output": "<1_0><2_0><3_0>\n"}],
         FakeTokenizer(),
         max_len=512,
-    )
-
-    row = dataset[0]
-
+    )[0]
     assert len(row["input_ids"]) == len(row["attention_mask"]) == len(row["labels"])
-    assert row["labels"].count(-100) > 0
-    assert row["labels"][-1] == FakeTokenizer.eos_token_id
+    assert row["labels"].count(-100) > 0 and row["labels"][-1] == FakeTokenizer.eos_token_id
 
 
-def test_minionerec_rl_dataset_keeps_original_prompt_completion_maps(tmp_path) -> None:
+def test_minionerec_rl_datasets_prompts_and_exclude_history(tmp_path: Path) -> None:
     prepared = _prepared_stub_dataset()
-    config = MiniOneRecConfig(
-        sid_file=_sid_file(tmp_path),
-        history_max_length=2,
-        rl_add_item_alignment_tasks=False,
-        rl_add_title_sequence_task=False,
+    sid_path = _sid_file(tmp_path)
+    codec = MiniOneRecSIDCodec.from_file(sid_path, num_items=prepared.get_num_items())
+
+    rl_plain = build_minionerec_rl_datasets(
+        MiniOneRecConfig(sid_file=sid_path, history_max_length=2, rl_add_item_alignment_tasks=False, rl_add_title_sequence_task=False),
+        codec,
+        prepared,
     )
-    codec = MiniOneRecSIDCodec.from_file(config.sid_file, num_items=prepared.get_num_items())
-
-    rl_data = build_minionerec_rl_datasets(config, codec, prepared)
-    first = rl_data.train_dataset[0]
-
+    first = rl_plain.train_dataset[0]
     assert first["prompt"].startswith("### User Input: \nThe user has interacted with items <1_0><2_0><3_0>")
     assert first["completion"] == "<1_1><2_1><3_1>\n"
     assert first["excluded_item_ids"] == (0,)
-    assert rl_data.prompt2history[first["prompt"]] == "<1_0><2_0><3_0>"
-    assert rl_data.history2target["<1_0><2_0><3_0>"] == "<1_1><2_1><3_1>\n"
-    assert rl_data.prompt2excluded_item_ids[first["prompt"]] == (0,)
+    assert rl_plain.prompt2history[first["prompt"]] == "<1_0><2_0><3_0>"
+    assert rl_plain.history2target["<1_0><2_0><3_0>"] == "<1_1><2_1><3_1>\n"
+    assert rl_plain.prompt2excluded_item_ids[first["prompt"]] == (0,)
 
-
-def test_minionerec_rl_exclude_history_skips_unreachable_repeated_targets(tmp_path) -> None:
-    prepared = _prepared_stub_dataset()
-    train_frame = prepared.get_train_dataset().frame.reset_index(drop=True).copy()
-    repeated_target = pd.DataFrame([{USER_ID: 0, ITEM_ID: 0, "timestamp": 99, LABEL: 1.0}])
-    prepared.get_train_dataset().frame = pd.concat([train_frame, repeated_target], ignore_index=True)
-
-    base_config = dict(
-        sid_file=_sid_file(tmp_path),
-        history_max_length=20,
-        rl_add_item_alignment_tasks=False,
-        rl_add_title_sequence_task=False,
-    )
-    codec = MiniOneRecSIDCodec.from_file(base_config["sid_file"], num_items=prepared.get_num_items())
-
-    unfiltered = build_minionerec_rl_datasets(MiniOneRecConfig(**base_config), codec, prepared)
-    filtered = build_minionerec_rl_datasets(MiniOneRecConfig(**base_config, rl_exclude_history=True), codec, prepared)
-
-    unfiltered_rows = [unfiltered.train_dataset[index] for index in range(len(unfiltered.train_dataset))]
-    filtered_rows = [filtered.train_dataset[index] for index in range(len(filtered.train_dataset))]
-    repeated_sid = codec.item_sid(0) + "\n"
-
-    assert any(row["completion"] == repeated_sid and 0 in row["excluded_item_ids"] for row in unfiltered_rows)
-    assert not any(row["completion"] == repeated_sid and 0 in row["excluded_item_ids"] for row in filtered_rows)
-
-
-def test_minionerec_rl_dataset_uses_active_source_alignment_tasks(tmp_path) -> None:
-    prepared = _prepared_stub_dataset()
-    config = MiniOneRecConfig(
-        sid_file=_sid_file(tmp_path),
-        rl_add_title_sequence_task=False,
-    )
-    codec = MiniOneRecSIDCodec.from_file(config.sid_file, num_items=prepared.get_num_items())
-
-    rl_data = build_minionerec_rl_datasets(config, codec, prepared)
-    prompts = [row["prompt"] for row in rl_data.train_dataset]
-
-    assert "### User Input: \nWhich item has the title: Alpha Quest?\n\n### Response:\n" in prompts
-    assert '### User Input: \nWhat is the title of item "<1_0><2_0><3_0>"?\n\n### Response:\n' not in prompts
-
-
-def test_minionerec_rl_description_prompt_parses_source_list_literal(tmp_path) -> None:
-    prepared = _prepared_stub_dataset()
+    # Source alignment tasks & list-literal description parsing.
     item_table = prepared.get_item_table()
     item_table.loc[item_table["item_id"] == 0, "description"] = "['first description', 'second description']"
     prepared._item_table = item_table
-    config = MiniOneRecConfig(
-        sid_file=_sid_file(tmp_path),
-        rl_add_title_sequence_task=False,
-    )
-    codec = MiniOneRecSIDCodec.from_file(config.sid_file, num_items=prepared.get_num_items())
-
-    rl_data = build_minionerec_rl_datasets(config, codec, prepared)
-    prompts = [row["prompt"] for row in rl_data.train_dataset]
-
+    rl_align = build_minionerec_rl_datasets(MiniOneRecConfig(sid_file=sid_path, rl_add_title_sequence_task=False), codec, prepared)
+    prompts = [row["prompt"] for row in rl_align.train_dataset]
+    assert "### User Input: \nWhich item has the title: Alpha Quest?\n\n### Response:\n" in prompts
+    assert '### User Input: \nWhat is the title of item "<1_0><2_0><3_0>"?\n\n### Response:\n' not in prompts
     assert (
         '### User Input: \nAn item can be described as follows: "first description". '
         "Which item is it describing?\n\n### Response:\n"
     ) in prompts
 
-
-def test_minionerec_ranking_reward_matches_original_group_logic() -> None:
-    config = MiniOneRecConfig(rl_num_generations=3, rl_reward_type="ranking")
-    prompt2history = {"prompt": "history"}
-    history2target = {"history": "<1_0><2_0><3_0>\n"}
-    rule_reward, ndcg_reward = build_minionerec_reward_functions(
-        config,
-        prompt2history=prompt2history,
-        history2target=history2target,
+    # rl_exclude_history skips unreachable repeated targets.
+    train_frame = prepared.get_train_dataset().frame.reset_index(drop=True).copy()
+    prepared.get_train_dataset().frame = pd.concat(
+        [train_frame, pd.DataFrame([{USER_ID: 0, ITEM_ID: 0, "timestamp": 99, LABEL: 1.0}])],
+        ignore_index=True,
     )
-    prompts = ["prompt", "prompt", "prompt"]
-    completions = ["wrong\n", "<1_0><2_0><3_0>\n", "other\n"]
+    base_kw = dict(sid_file=sid_path, history_max_length=20, rl_add_item_alignment_tasks=False, rl_add_title_sequence_task=False)
+    unfiltered = build_minionerec_rl_datasets(MiniOneRecConfig(**base_kw), codec, prepared)
+    filtered = build_minionerec_rl_datasets(MiniOneRecConfig(**base_kw, rl_exclude_history=True), codec, prepared)
+    repeated_sid = codec.item_sid(0) + "\n"
+    assert any(unfiltered.train_dataset[i]["completion"] == repeated_sid and 0 in unfiltered.train_dataset[i]["excluded_item_ids"] for i in range(len(unfiltered.train_dataset)))
+    assert not any(filtered.train_dataset[i]["completion"] == repeated_sid and 0 in filtered.train_dataset[i]["excluded_item_ids"] for i in range(len(filtered.train_dataset)))
 
-    assert rule_reward(prompts, completions) == [0.0, 1.0, 0.0]
-    ranking = ndcg_reward(prompts, completions)
-    assert ranking[1] == 0.0
-    assert ranking[0] < ranking[2] < 0.0
 
-
-def test_minionerec_ranking_only_reward_omits_rule_reward() -> None:
-    config = MiniOneRecConfig(rl_num_generations=3, rl_reward_type="ranking_only")
+@pytest.mark.parametrize(
+    ("reward_type", "expected_count"),
+    [("rule", 1), ("ranking", 2), ("ranking_only", 1)],
+)
+def test_minionerec_reward_functions(reward_type: str, expected_count: int) -> None:
+    config = MiniOneRecConfig(rl_num_generations=3, rl_reward_type=reward_type)
     reward_funcs = build_minionerec_reward_functions(
         config,
         prompt2history={"prompt": "history"},
         history2target={"history": "<1_0><2_0><3_0>\n"},
     )
+    assert len(reward_funcs) == expected_count
+    prompts = ["prompt", "prompt", "prompt"]
+    completions = ["wrong\n", "<1_0><2_0><3_0>\n", "other\n"]
 
-    assert len(reward_funcs) == 1
-    rewards = reward_funcs[0](
-        ["prompt", "prompt", "prompt"],
-        ["wrong\n", "<1_0><2_0><3_0>\n", "other\n"],
-    )
+    if reward_type == "rule":
+        assert reward_funcs[0](prompts, completions) == [0.0, 1.0, 0.0]
+    elif reward_type == "ranking":
+        assert reward_funcs[0](prompts, completions) == [0.0, 1.0, 0.0]
+        ranking = reward_funcs[1](prompts, completions)
+        assert ranking[1] == 0.0 and ranking[0] < ranking[2] < 0.0
+    else:
+        ranking = reward_funcs[0](prompts, completions)
+        assert ranking[1] == 0.0 and ranking[0] < ranking[2] < 0.0
 
-    assert rewards[1] == 0.0
-    assert rewards[0] < rewards[2] < 0.0
 
-
-def test_minionerec_reward_normalization_matches_source_mismatch() -> None:
+def test_minionerec_reward_normalization_and_grpo_defaults() -> None:
     text = " <1_0><2_0><3_0> \n"
-
     assert normalize_minionerec_rule_text(text) == "<1_0><2_0><3_0>"
     assert normalize_minionerec_ranking_text(text) == " <1_0><2_0><3_0> "
 
-
-def test_minionerec_grpo_defaults_follow_source_script() -> None:
-    config = MiniOneRecConfig()
-
-    assert config.rl_train_batch_size == 64
-    assert config.rl_eval_batch_size == 128
-    assert config.rl_gradient_accumulation_steps == 2
-    assert config.rl_num_train_epochs == 2
-    assert config.rl_learning_rate == 1.0e-5
-    assert config.rl_beta == 1.0e-3
-    assert config.rl_sync_ref_model is True
-    assert config.rl_exclude_history is False
-    assert config.rl_eval_steps == 0.0999
-    assert config.allow_duplicate_sid_aliases is False
+    cfg = MiniOneRecConfig()
+    assert cfg.rl_train_batch_size == 64 and cfg.rl_eval_batch_size == 128
+    assert cfg.rl_gradient_accumulation_steps == 2 and cfg.rl_num_train_epochs == 2
+    assert cfg.rl_learning_rate == 1.0e-5 and cfg.rl_beta == 1.0e-3
+    assert cfg.rl_sync_ref_model is True and cfg.rl_exclude_history is False
+    assert cfg.rl_eval_steps == 0.0999 and cfg.allow_duplicate_sid_aliases is False
 
 
-def test_minionerec_generation_selection_follows_recbole_topk_shape(tmp_path) -> None:
-    config = MiniOneRecConfig(sid_file=_sid_file(tmp_path), topk=(4,))
+def test_minionerec_generation_selection_collator_and_prefix_cache(tmp_path: Path) -> None:
+    prepared = _prepared_stub_dataset()
+    config = MiniOneRecConfig(sid_file=_sid_file(tmp_path), history_max_length=2, topk=(4,), model_name_or_path="toy-model", constraint_cache_size=2)
     codec = MiniOneRecSIDCodec.from_file(config.sid_file, num_items=8)
 
     predictions, stats = _select_generated_item_ids(
@@ -374,52 +308,73 @@ def test_minionerec_generation_selection_follows_recbole_topk_shape(tmp_path) ->
         excluded=set(),
         k=4,
     )
-
     assert predictions == [2, 3, -1, -1]
-    assert stats["invalid_generations"] == 1
-    assert stats["duplicate_generations"] == 1
-    assert stats["padded_predictions"] == 2
+    assert stats["invalid_generations"] == 1 and stats["duplicate_generations"] == 1 and stats["padded_predictions"] == 2
 
-
-def test_minionerec_generation_collator_matches_eval_prompt_semantics(tmp_path) -> None:
-    prepared = _prepared_stub_dataset()
-    config = MiniOneRecConfig(sid_file=_sid_file(tmp_path), history_max_length=2)
-    codec = MiniOneRecSIDCodec.from_file(config.sid_file, num_items=prepared.get_num_items())
     tokenizer = FakeTokenizer()
     collator = MiniOneRecGenerationCollator(config, prepared, tokenizer, codec)
-    valid_frame = prepared.get_eval_dataset("valid").frame.iloc[[0]]
-
-    batch = collator(valid_frame)
-    valid_sft_example = build_sequence_sft_examples(config, codec, prepared, split="valid", eval_prompt=True)[0]
-    expected_prompt = f'### User Input: \n{valid_sft_example["input"]}\n\n### Response:\n'
-
+    batch = collator(prepared.get_eval_dataset("valid").frame.iloc[[0]])
+    valid_ex = build_sequence_sft_examples(config, codec, prepared, split="valid", eval_prompt=True)[0]
     assert tokenizer.calls[0] == MINIONEREC_SEQREC_INSTRUCTION
-    assert expected_prompt in tokenizer.calls
+    assert f'### User Input: \n{valid_ex["input"]}\n\n### Response:\n' in tokenizer.calls
     assert tuple(batch["input_ids"].shape) == (1, len(batch["attention_mask"][0]))
 
-
-def test_minionerec_constraint_prefix_cache_reuses_excluded_sets(tmp_path) -> None:
-    config = MiniOneRecConfig(
-        sid_file=_sid_file(tmp_path),
-        model_name_or_path="toy-model",
-        constraint_cache_size=2,
-    )
-    codec = MiniOneRecSIDCodec.from_file(config.sid_file, num_items=8)
     eval_model = MiniOneRecGenerationRetrievalModel(config, object(), FakeTokenizer(), codec)
-
     first_entry, first_stats = eval_model._constraint_prefix_for_excluded(set())
     second_entry, second_stats = eval_model._constraint_prefix_for_excluded(set())
     third_entry, third_stats = eval_model._constraint_prefix_for_excluded({0})
-
-    assert first_entry is second_entry
-    assert third_entry is not first_entry
+    assert first_entry is second_entry and third_entry is not first_entry
     assert first_stats == {"constraint_cache_misses": 1}
     assert second_stats == {"constraint_cache_hits": 1}
     assert third_stats == {"constraint_cache_misses": 1}
 
 
-def test_minionerec_pipeline_smoke_uses_full_eval_and_writes_result(tmp_path, monkeypatch) -> None:
-    ensure_stub_tables()
+@pytest.mark.parametrize(
+    ("stage", "method_name", "extra_cfg"),
+    [
+        ("sft", "run_sft", {}),
+        ("grpo", "run_rl", {}),
+        ("evaluation", "evaluate", {"model_checkpoint_path": "/tmp/ckpt"}),
+    ],
+)
+def test_minionerec_trainer_run_stage_dispatch_and_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    method_name: str,
+    extra_cfg: dict[str, str],
+) -> None:
+    sid_path = _sid_file(tmp_path)
+    calls: list[tuple[str, Path]] = []
+    trainer = MiniOneRecTrainer(MiniOneRecConfig(sid_file=sid_path, pipeline_stage=stage, **extra_cfg))
+    monkeypatch.setattr(
+        trainer,
+        method_name,
+        lambda task_data, **kw: calls.append((method_name, kw["output_dir"])) or {"stage": stage},
+    )
+    out = trainer.run(object(), tmp_path / stage)
+    assert out == {"stage": stage}
+    assert calls == [(method_name, tmp_path / stage)]
+
+
+def test_minionerec_trainer_run_validation_errors(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="sid_file"):
+        MiniOneRecTrainer(MiniOneRecConfig(sid_file="", pipeline_stage="sft")).run(object(), tmp_path)
+
+    sid_path = _sid_file(tmp_path)
+    with pytest.raises(ValueError, match="model_checkpoint_path"):
+        MiniOneRecTrainer(MiniOneRecConfig(sid_file=sid_path, pipeline_stage="evaluation")).run(object(), tmp_path)
+
+    with pytest.raises(ValueError, match="Unknown MiniOneRec pipeline_stage"):
+        MiniOneRecTrainer(MiniOneRecConfig(sid_file=sid_path, pipeline_stage="bad")).run(object(), tmp_path)
+
+
+def test_minionerec_pipeline_smoke_uses_full_eval_and_writes_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stub_tables,
+) -> None:
+    del stub_tables
     sid_path = _sid_file(tmp_path)
     output_dir = tmp_path / "outputs"
     captured: dict[str, object] = {}
@@ -463,7 +418,6 @@ def test_minionerec_pipeline_smoke_uses_full_eval_and_writes_result(tmp_path, mo
     )
 
     result = run_experiment(cfg)
-
     assert result["fit"] == {"stage": "sft"}
     assert captured == {"stage": "sft", "output_dir": output_dir, "has_seen_item_ids": True}
     result_json = json.loads((output_dir / "result.json").read_text(encoding="utf-8"))
