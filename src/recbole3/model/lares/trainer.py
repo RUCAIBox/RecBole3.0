@@ -350,13 +350,15 @@ class LARESTrainer(Trainer):
     ) -> tuple[torch.Tensor, float]:
         per_step_logps_list: list[torch.Tensor] = []
         ref_per_step_logps_list: list[torch.Tensor] = []
+        rollout_steps: list[int] = []
 
         for _ in range(group_num):
             _, _, step_logps = model._encode(item_ids, lengths, return_all_states=True)
             # step_logps: [B, T, N] -> permute to [T, B, N]
             per_step_logps_list.append(step_logps.permute(1, 0, 2))
 
-            num_steps = step_logps.shape[1]
+            num_steps = int(step_logps.shape[1])
+            rollout_steps.append(num_steps)
             with torch.no_grad():
                 _, _, ref_step_logps = ref_model._encode(
                     item_ids, lengths, return_all_states=True, num_steps=num_steps,
@@ -368,11 +370,12 @@ class LARESTrainer(Trainer):
         ref_per_step_logps = _interleave_and_pad(ref_per_step_logps_list)
 
         BG, T, N = per_step_logps.shape
-        action_mask = (per_step_logps[:, :, 0] != 0).long()
-        action_len = action_mask.sum(dim=1)
+        batch_size = int(item_ids.shape[0])
+        action_len = torch.tensor(rollout_steps, dtype=torch.long, device=per_step_logps.device).repeat(batch_size)
+        action_mask = (torch.arange(T, device=per_step_logps.device).unsqueeze(0) < action_len.unsqueeze(1)).long()
 
         # Last-step logits for reward (gather last valid position)
-        idx = (action_len - 1).view(-1, 1, 1).expand(-1, 1, N)
+        idx = (action_len - 1).clamp(min=0).view(-1, 1, 1).expand(-1, 1, N)
         last_step_logps = per_step_logps.gather(1, idx).squeeze(1)
 
         # Repeat pos_items to match group-interleaved layout [B*G]
