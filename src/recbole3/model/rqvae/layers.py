@@ -138,11 +138,16 @@ class VQLayer(nn.Module):
 
         if (self.training and self.use_sk) or (self.use_sk and infer_use_sk):
             dist = self.center_distance(dist)
-            dist = dist.double()
-            Q = self.sinkhorn(dist, self.sk_epsilon, self.sk_iters)
+            orig_device = dist.device
+            sk_dist = (
+                dist.detach().cpu().double()
+                if orig_device.type == "mps"
+                else dist.double()
+            )
+            Q = self.sinkhorn(sk_dist, self.sk_epsilon, self.sk_iters)
             if torch.isnan(Q).any() or torch.isinf(Q).any():
                 raise RuntimeError(f"Sinkhorn Algorithm returns nan/inf values.")
-            embed_ind = torch.argmax(Q, dim=-1)
+            embed_ind = torch.argmax(Q, dim=-1).to(orig_device)
         else:
             embed_ind = torch.argmin(dist, dim=-1)
 
@@ -262,11 +267,16 @@ class EMAVQLayer(VQLayer):
 
         if (self.training and self.use_sk) or (self.use_sk and infer_use_sk):
             dist = self.center_distance(dist)
-            dist = dist.double()
-            Q = self.sinkhorn(dist, self.sk_epsilon, self.sk_iters)
+            orig_device = dist.device
+            sk_dist = (
+                dist.detach().cpu().double()
+                if orig_device.type == "mps"
+                else dist.double()
+            )
+            Q = self.sinkhorn(sk_dist, self.sk_epsilon, self.sk_iters)
             if torch.isnan(Q).any() or torch.isinf(Q).any():
                 raise RuntimeError(f"Sinkhorn Algorithm returns nan/inf values.")
-            embed_ind = torch.argmax(Q, dim=-1)
+            embed_ind = torch.argmax(Q, dim=-1).to(orig_device)
         else:
             embed_ind = torch.argmin(dist, dim=-1)
 

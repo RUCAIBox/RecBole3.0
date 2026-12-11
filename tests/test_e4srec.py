@@ -45,27 +45,57 @@ def _make_pretrained_embeds(
     return path
 
 
+def _gpt2_bytes_to_unicode() -> dict[int, str]:
+    """Standard GPT-2 byte-to-unicode mapping (avoids relying on private transformers internals)."""
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = bs[:]
+    n = 0
+    for b in range(2**8):
+        if b not in bs:
+            bs.append(b)
+            cs.append(2**8 + n)
+            n += 1
+    return dict(zip(bs, (chr(c) for c in cs)))
+
+
 def _create_tiny_gpt2_checkpoint(model_dir: Path) -> Path:
-    """Build a self-contained local GPT-2 checkpoint (model + slow tokenizer) with zero network access."""
+    """Build a self-contained local GPT-2 checkpoint (model + tokenizer) with zero network access."""
+    import inspect
+
     from transformers import GPT2Config, GPT2Model, GPT2Tokenizer
-    from transformers.models.gpt2.tokenization_gpt2 import bytes_to_unicode
 
     model_dir.mkdir(parents=True, exist_ok=True)
-    vocab = {tok: idx for idx, tok in enumerate(bytes_to_unicode().values())}
+    vocab = {tok: idx for idx, tok in enumerate(_gpt2_bytes_to_unicode().values())}
     vocab["<|endoftext|>"] = len(vocab)
 
-    vocab_file = model_dir / "vocab.json"
-    merges_file = model_dir / "merges.txt"
-    vocab_file.write_text(json.dumps(vocab), encoding="utf-8")
-    merges_file.write_text("#version: 0.2\n", encoding="utf-8")
-
-    tokenizer = GPT2Tokenizer(
-        vocab_file=str(vocab_file),
-        merges_file=str(merges_file),
+    special_kwargs = dict(
         bos_token="<|endoftext|>",
         eos_token="<|endoftext|>",
         unk_token="<|endoftext|>",
     )
+    init_params = inspect.signature(GPT2Tokenizer.__init__).parameters
+    if "vocab_file" in init_params:
+        # transformers 4.x slow GPT2Tokenizer takes vocab_file / merges_file paths
+        vocab_file = model_dir / "vocab.json"
+        merges_file = model_dir / "merges.txt"
+        vocab_file.write_text(json.dumps(vocab), encoding="utf-8")
+        merges_file.write_text("#version: 0.2\n", encoding="utf-8")
+        tokenizer = GPT2Tokenizer(
+            vocab_file=str(vocab_file),
+            merges_file=str(merges_file),
+            **special_kwargs,
+        )
+    else:
+        # transformers 5.x TokenizersBackend-based GPT2Tokenizer takes vocab / merges directly
+        tokenizer = GPT2Tokenizer(
+            vocab=vocab,
+            merges=[],
+            **special_kwargs,
+        )
     tokenizer.save_pretrained(model_dir)
 
     config = GPT2Config(

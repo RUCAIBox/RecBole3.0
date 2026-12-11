@@ -822,7 +822,7 @@ def _build_parameter_norm_callback() -> Any:
             with torch.no_grad():
                 for parameter in model.parameters():
                     if parameter.requires_grad:
-                        squared += parameter.detach().float().norm().double().pow(2).cpu()
+                        squared += parameter.detach().float().norm().cpu().double().pow(2)
             record: dict[str, float | int] = {
                 "step": int(state.global_step),
                 "parameter_norm": float(torch.sqrt(squared)),

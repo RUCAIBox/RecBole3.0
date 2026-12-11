@@ -347,7 +347,8 @@ class LETTERTrainer(RQVAETrainer):
         prepared_model.eval()
         all_tokens: list[torch.Tensor] = []
         per_example_metrics: list[torch.Tensor] = []
-        unused_codes_sum = torch.zeros((), dtype=torch.float64, device=accelerator.device)
+        unused_codes_dtype = torch.float32 if accelerator.device.type == "mps" else torch.float64
+        unused_codes_sum = torch.zeros((), dtype=unused_codes_dtype, device=accelerator.device)
         num_batches = 0
 
         with torch.no_grad():
@@ -360,7 +361,7 @@ class LETTERTrainer(RQVAETrainer):
                     self._gather_for_metrics(
                         self._compute_eval_example_metrics(unwrapped_for_labels.config, batch, outputs, F),
                         accelerator,
-                    ).double().cpu()
+                    ).cpu().double()
                 )
                 unused_codes_sum += float(outputs["unused_codes"])
                 num_batches += 1

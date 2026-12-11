@@ -260,10 +260,17 @@ class VectorQuantizer(nn.Module):
             raise NotImplementedError(f"Unsupported ETEGRec RQVAE distance: {self.dist}")
 
         if self.sk_epsilon > 0 and (self.training or conflict):
-            q = sinkhorn_algorithm(self.center_distance_for_constraint(distances).double(), self.sk_epsilon, self.sk_iters)
+            centered = self.center_distance_for_constraint(distances)
+            orig_device = centered.device
+            sk_dist = (
+                centered.detach().cpu().double()
+                if orig_device.type == "mps"
+                else centered.double()
+            )
+            q = sinkhorn_algorithm(sk_dist, self.sk_epsilon, self.sk_iters)
             if torch.isnan(q).any() or torch.isinf(q).any():
                 raise ValueError("ETEGRec RQVAE Sinkhorn assignment returned NaN or infinite values.")
-            indices = torch.argmax(q, dim=-1)
+            indices = torch.argmax(q, dim=-1).to(orig_device)
         else:
             indices = torch.argmin(distances, dim=-1)
 
@@ -341,8 +348,15 @@ class EMAVectorQuantizer(VectorQuantizer):
             - 2 * torch.matmul(latent, self.embedding.t())
         )
         if self.sk_epsilon > 0 and (self.training or conflict):
-            q = sinkhorn_algorithm(self.center_distance_for_constraint(distances).double(), self.sk_epsilon, self.sk_iters)
-            indices = torch.argmax(q, dim=-1)
+            centered = self.center_distance_for_constraint(distances)
+            orig_device = centered.device
+            sk_dist = (
+                centered.detach().cpu().double()
+                if orig_device.type == "mps"
+                else centered.double()
+            )
+            q = sinkhorn_algorithm(sk_dist, self.sk_epsilon, self.sk_iters)
+            indices = torch.argmax(q, dim=-1).to(orig_device)
         else:
             indices = torch.argmin(distances, dim=-1)
         x_q = F.embedding(indices, self.embedding).view(x.shape)

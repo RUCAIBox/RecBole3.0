@@ -135,11 +135,17 @@ class LetterVQLayer(nn.Module):
         )
 
         if (self.training and self.use_sk) or (self.use_sk and infer_use_sk):
-            dist = self.center_distance(dist).double()
-            q = self.sinkhorn(dist, self.sk_epsilon, self.sk_iters)
+            dist = self.center_distance(dist)
+            orig_device = dist.device
+            sk_dist = (
+                dist.detach().cpu().double()
+                if orig_device.type == "mps"
+                else dist.double()
+            )
+            q = self.sinkhorn(sk_dist, self.sk_epsilon, self.sk_iters)
             if torch.isnan(q).any() or torch.isinf(q).any():
                 print("Sinkhorn Algorithm returns nan/inf values.")
-            embed_ind = torch.argmax(q, dim=-1)
+            embed_ind = torch.argmax(q, dim=-1).to(orig_device)
         else:
             embed_ind = torch.argmin(dist, dim=-1)
 
@@ -198,11 +204,17 @@ class LetterVQLayer(nn.Module):
             + code_embs.pow(2).sum(1, keepdim=True).t()
         )
         if self.use_sk:
-            dist = self.center_distance(dist).double()
-            q = self.sinkhorn(dist, self.sk_epsilon, self.sk_iters)
+            dist = self.center_distance(dist)
+            orig_device = dist.device
+            sk_dist = (
+                dist.detach().cpu().double()
+                if orig_device.type == "mps"
+                else dist.double()
+            )
+            q = self.sinkhorn(sk_dist, self.sk_epsilon, self.sk_iters)
             if torch.isnan(q).any() or torch.isinf(q).any():
                 print("Sinkhorn Algorithm returns nan/inf values.")
-            embed_ind = torch.argmax(q, dim=-1).view(*x.shape[:-1])
+            embed_ind = torch.argmax(q, dim=-1).to(orig_device).view(*x.shape[:-1])
         else:
             embed_ind = torch.argmin(dist, dim=-1).view(*x.shape[:-1])
         x_q = self.embed_code(embed_ind)
