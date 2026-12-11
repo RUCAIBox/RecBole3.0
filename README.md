@@ -15,10 +15,12 @@
 [Datasets]: https://github.com/RUCAIBox/RecDatasets
 [Paper]: https://arxiv.org/abs/2206.07351
 
-**Docs**: 
-[Run](docs/running.md) |
-[Architecture](docs/architecture-v2.md) |
-[Develop](docs/component-authoring.md)
+**Docs**:
+[Getting Started](docs/getting-started.md) |
+[Models](docs/models/README.md) |
+[Architecture](docs/architecture.md) |
+[Develop](docs/developing.md) |
+[Examples](examples/README.md)
 
 To support the emerging recommendation paradigms, we develop **RecBole3.0**, an LLM-inspired recommendation library covering representative up-to-date approaches.
 
