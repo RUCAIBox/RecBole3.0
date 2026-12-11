@@ -5,7 +5,7 @@ model:
   backbone: sasrec
 
   # --- SASRec Transformer ---
-  history_max_length: 50
+  history_max_length: 20
   embedding_dim: 256
   num_layers: 2
   num_heads: 2
@@ -46,18 +46,14 @@ model:
   linear_dropout_rate: 0.0
   num_time_buckets: 128
 
-dataset:
-  metadata_mode: fields
-  download_source: huggingface
-
 trainer:
   batch_size: 512
   shuffle: true
   monitor: ndcg@10
-  max_epochs: 10
+  max_epochs: 100
   early_stopping:
     enabled: true
-    patience: 2
+    patience: 10
     min_delta: 0.001
   checkpoint:
     save_best: true
@@ -67,7 +63,7 @@ trainer:
       lr: 0.001
   eval:
     protocol: full
-    exclude_history: true
+    exclude_history: false
     metrics:
       - name: recall
         ks: [5, 10, 20]

@@ -4,11 +4,11 @@ model:
   name: lcrec
 
   # SID mapping
-  sid_file: "Path/to/item_sids.json"
+  sid_file: ""
 
   # LLM backbone
-  model_name_or_path: "path/to/Qwen2.5-1.5B"
-  attn_implementation: "flash_attention_2"
+  model_name_or_path: "Qwen/Qwen2.5-1.5B"
+  attn_implementation: "sdpa"
   torch_dtype: bfloat16
 
   # LoRA
@@ -19,7 +19,7 @@ model:
     - q_proj
     - k_proj
     - v_proj
-    - out_proj
+    - o_proj
   lora_modules_to_save:
     - embed_tokens
     - lm_head

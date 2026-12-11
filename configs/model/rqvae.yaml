@@ -20,7 +20,7 @@ model:
   # PCA can hurt fine-grained separation; keep full dimension by default.
   sem_emb_pca: 0
   text_field: metadata_text
-  sent_emb_model: /media/public/models/huggingface/sentence-transformers/sentence-t5-base
+  sent_emb_model: sentence-transformers/sentence-t5-base
   sent_emb_batch_size: 32
   sid_collision_handling: extend # extend or sinkhorn
   # Output format:

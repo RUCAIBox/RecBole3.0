@@ -29,7 +29,7 @@ model:
   opq_gpu_id: 0
   faiss_omp_num_threads: 32
 
-  max_item_seq_len: 50
+  max_item_seq_len: 20
   n_embd: 448
   n_layer: 2
   n_head: 4
@@ -81,6 +81,6 @@ trainer:
     exclude_history: false
     metrics:
       - name: ndcg
-        ks: [10]
+        ks: [5, 10]
       - name: recall
-        ks: [10]
+        ks: [5, 10]

@@ -4,21 +4,21 @@ model:
   name: llamarec
   history_max_length: 20
   candidate_topk: 20
-  retrieved_path: outputs/lrurec_grid/wd0_drop0.2/retrieved.pkl
+  retrieved_path: ""
   item_text_field: title
-  base_model: /media/public/models/huggingface/Qwen/Qwen2.5-3B
-  tokenizer_path: /media/public/models/huggingface/Qwen/Qwen2.5-3B
+  base_model: "Qwen/Qwen2.5-3B"
+  tokenizer_path: "Qwen/Qwen2.5-3B"
   max_title_tokens: 32
   max_text_length: 1536
   auto_stage1: true
   stage1_output_dir: ""
   stage1_save_full_score_matrix: false
   stage1_max_epochs: null
-  stage1_history_max_length: 50
+  stage1_history_max_length: 20
   negative_sample_size: 19
   train_on_inputs: false
   load_in_4bit: true
-  local_files_only: true
+  local_files_only: false
   use_double_quant: true
   quant_type: nf4
   lora_r: 8
@@ -27,7 +27,7 @@ model:
   lora_target_modules: [q_proj, v_proj]
 
 trainer:
-  run_mode: sanity
+  run_mode: training
   batch_size: 8
   micro_batch_size: 1
   eval_batch_size: 8

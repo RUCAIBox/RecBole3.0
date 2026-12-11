@@ -2,18 +2,18 @@
 
 model:
   name: llmrank
-  history_max_length: 50
+  history_max_length: 20
   backbone_topk: 100
   recall_budget: 20
   candidate_source: bm25 # bm25, random, or one registered retrieval backbone such as hstu
   candidate_seed: 42
   candidate_cache_dir: outputs/candidate_cache
   candidate_file_dir: outputs/candidate_files
-  refresh_candidate_cache: true
+  refresh_candidate_cache: false
   use_candidate_file: true
   selected_user_count: 200
   has_gt: false
-  fix_pos: -1     # 如果要插入ground truth, -1表示插入末尾，0表示插入开头
+  fix_pos: -1     # when has_gt=true: -1 inserts at end, 0 inserts at beginning
   shuffle: false  # shuffle the candidate list
   boots: 0
   item_text_field: title
@@ -22,7 +22,7 @@ model:
   bm25_fallback_text_field: metadata_text
   backbone_checkpoint_path: null
   backbone_model:
-    history_max_length: 50
+    history_max_length: 20
     embedding_dim: 64
     num_layers: 2
     num_heads: 2
@@ -49,7 +49,7 @@ model:
         lr: 0.001
     eval:
       protocol: full
-      exclude_history: true
+      exclude_history: false
       metrics:
         - name: recall
           ks: [10]
@@ -57,8 +57,8 @@ model:
   backend: openai
   parsing_strategy: title
   prompt_strategy: sequential # sequential, recency_focused, in_context_learning
-  api_model_name: "/mnt/data/model/Qwen2.5-7B-Instruct"
-  api_base_url: http://localhost:8001/v1/chat/completions
+  api_model_name: "gpt-4o-mini"
+  api_base_url: "https://api.openai.com/v1/chat/completions"
   api_key_env: OPENAI_API_KEY
   temperature: 0.2
   max_output_tokens: 512
@@ -73,7 +73,6 @@ model:
 
 dataset:
   metadata_mode: fields
-  download_source: huggingface
 
 trainer:
   batch_size: 100
@@ -91,6 +90,6 @@ trainer:
     candidate_seed: 42
     metrics:
       - name: ndcg
-        ks: [10]
+        ks: [5, 10]
       - name: recall
-        ks: [10]
+        ks: [5, 10]

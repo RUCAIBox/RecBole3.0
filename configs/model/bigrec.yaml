@@ -6,13 +6,13 @@ model:
   name: bigrec
 
   # ── LLM Backbone ────────────────────────────────────────────────────────────
-  llm_path: "/mnt/data/model/Llama-3.1-8B-Instruct"   # REQUIRED: local path or HF hub id
-  device_id: 6                          # GPU index (ignored under torchrun)
+  llm_path: "meta-llama/Llama-3.1-8B-Instruct"  # local path or HF hub id
+  device_id: 0                          # GPU index (ignored under torchrun)
   pipeline_parallel: false              # shard model across pipeline_parallel_gpus GPUs
   pipeline_parallel_gpus: 2
   torch_dtype: float16                  # "float16" or "bfloat16"
   load_in_8bit: false                   # INT8 quantization via bitsandbytes
-  attn_implementation: flash_attention_2  # "eager" or "flash_attention_2"
+  attn_implementation: sdpa             # "sdpa", "eager", or "flash_attention_2"
 
   # ── LoRA ────────────────────────────────────────────────────────────────────
   use_lora: true
@@ -47,7 +47,7 @@ model:
   load_best_model_at_end: true
   deepspeed: null                       # path to a DeepSpeed JSON config, or null
   early_stopping_patience: 5
-  sample_num: 1024                        # -1 = full dataset; N = subsample N rows
+  sample_num: -1                        # -1 = full dataset; N = subsample N rows
   max_steps: -1                      # hard step cap; -1 = use num_train_epochs
 
   # ── Beam-Search Generation ───────────────────────────────────────────────────
@@ -87,10 +87,10 @@ model:
   # Generation runs in a one-shot subprocess calling LLM.beam_search (vLLM's
   # only beam-search-capable API from 0.6.4 onward).  Set vllm_conda_env if
   # vLLM lives in a different conda env from the training environment.
-  vllm_conda_env: "vllm"                    # conda env name with vLLM; empty = current env
-  vllm_device_id: 8                     # starting GPU index for the vLLM subprocess
-  vllm_tensor_parallel_size: 2          # number of GPUs for vLLM tensor parallelism (>1 for large models)
-  vllm_gpu_memory_utilization: 0.8      # fraction of GPU VRAM vLLM pre-allocates; lower if OOM on startup
+  vllm_conda_env: ""                    # conda env name with vLLM; empty = current env
+  vllm_device_id: 0                     # starting GPU index for the vLLM subprocess
+  vllm_tensor_parallel_size: 1          # number of GPUs for vLLM tensor parallelism (>1 for large models)
+  vllm_gpu_memory_utilization: 0.85     # fraction of GPU VRAM vLLM pre-allocates; lower if OOM on startup
 
   # ── Pipeline Control ─────────────────────────────────────────────────────────
   pipeline_stage: training              # "training" or "evaluation"
@@ -98,4 +98,3 @@ model:
 
 dataset:
   metadata_mode: fields
-  download_source: huggingface

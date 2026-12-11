@@ -11,17 +11,17 @@ class LlamaRecConfig(SequentialModelConfig):
     history_max_length: int = field(default=20, metadata={"help": "Maximum history titles included in the prompt."})
     candidate_topk: int = field(default=20, metadata={"help": "Number of LRURec candidates represented by A-T."})
     retrieved_path: str = field(
-        default="outputs/lrurec_grid/wd0_drop0.2/retrieved.pkl",
+        default="",
         metadata={"help": "RecBole3 LRURec candidates used by validation and test."},
     )
     item_text_field: str = field(default="title", metadata={"help": "Item table field used in prompts."})
     base_model: str = field(
-        default="/media/public/models/huggingface/Qwen/Qwen2.5-3B",
-        metadata={"help": "Local base model path."},
+        default="Qwen/Qwen2.5-3B",
+        metadata={"help": "Base causal LM path or HuggingFace Hub identifier."},
     )
     tokenizer_path: str = field(
-        default="/media/public/models/huggingface/Qwen/Qwen2.5-3B",
-        metadata={"help": "Local tokenizer path."},
+        default="Qwen/Qwen2.5-3B",
+        metadata={"help": "Tokenizer path or HuggingFace Hub identifier."},
     )
     max_title_tokens: int = field(default=32, metadata={"help": "Maximum tokenizer tokens retained per title."})
     max_text_length: int = field(default=1536, metadata={"help": "Maximum left-truncated prompt length."})
@@ -48,7 +48,7 @@ class LlamaRecConfig(SequentialModelConfig):
     negative_sample_size: int = field(default=19, metadata={"help": "Random train negatives per positive."})
     train_on_inputs: bool = field(default=False, metadata={"help": "Whether prompt tokens participate in loss."})
     load_in_4bit: bool = field(default=True, metadata={"help": "Load the base model with NF4 quantization."})
-    local_files_only: bool = field(default=True)
+    local_files_only: bool = field(default=False)
     use_double_quant: bool = field(default=True)
     quant_type: str = field(default="nf4")
     lora_r: int = field(default=8)

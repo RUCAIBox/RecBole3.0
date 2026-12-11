@@ -2,7 +2,7 @@
 
 model:
   name: hstu
-  history_max_length: 50
+  history_max_length: 20
   embedding_dim: 64
   num_layers: 4
   num_heads: 2
@@ -21,7 +21,7 @@ trainer:
   batch_size: 128
   shuffle: true
   monitor: ndcg@10
-  max_epochs: 1
+  max_epochs: 100
   early_stopping:
     enabled: True
     patience: 10
@@ -32,7 +32,7 @@ trainer:
       lr: 0.001
   eval:
     protocol: full
-    exclude_history: true
+    exclude_history: false
     metrics:
       - name: recall
         ks: [5, 10]
