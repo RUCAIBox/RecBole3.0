@@ -204,7 +204,7 @@ class MRRMetric(BaseRetrievalMetric):
         for k in self.ks:
             relevance = _compute_binary_relevance(pred_item_ids[:, :k], target_item_ids, target_mask)
             reciprocal_ranks = relevance / np.arange(1, k + 1, dtype=np.float64)[None, :]
-            results[f"{self.name}@{k}"] = float(np.mean(np.sum(reciprocal_ranks, axis=1)[valid_rows]))
+            results[f"{self.name}@{k}"] = float(np.mean(np.max(reciprocal_ranks, axis=1)[valid_rows]))
         return results
 
 

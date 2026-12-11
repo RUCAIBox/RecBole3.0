@@ -57,7 +57,7 @@ lc-rec = [
 ]
 
 bigrec = [
-  "transformers>=4.40,<5.0",    # AutoModelForCausalLM, AutoTokenizer, Trainer, TrainingArguments
+  "transformers>=4.40,<6.0",    # AutoModelForCausalLM, AutoTokenizer, Trainer, TrainingArguments
   "peft>=0.9.0,<0.19.0",        # LoRA via get_peft_model / PeftModel
   "tqdm>=4.60.0",               # progress bar during beam-search evaluation
   # Optional: install bitsandbytes separately when load_in_8bit=true
@@ -66,7 +66,7 @@ bigrec = [
 llamarec = [
   "bitsandbytes>=0.41",
   "peft>=0.7",
-  "transformers>=4.40,<5.0",
+  "transformers>=4.40,<6.0",
 ]
 
 llmrank = [

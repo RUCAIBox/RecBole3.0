@@ -96,7 +96,9 @@ class LSRMModel(BaseRetrievalModel):
                 device=logits.device, dtype=torch.long
             )
             mask = exclude_mask.to(device=logits.device, dtype=torch.bool)
-            last_logits.scatter_(1, exclude_token_ids, float("-inf") * mask.float())
+            if mask.any():
+                row_indices = torch.arange(last_logits.shape[0], device=logits.device).unsqueeze(1).expand_as(mask)
+                last_logits[row_indices[mask], exclude_token_ids[mask]] = float("-inf")
 
         # mask padding token (0) and EOS token (num_items + 1)
         vocab_size = self._num_items + 2

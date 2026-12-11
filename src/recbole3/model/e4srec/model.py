@@ -49,10 +49,16 @@ class E4SRecModel(BaseRetrievalModel):
 
         device_map = self._resolve_device_map(self.config.device_map)
 
-        from transformers import AutoModel, AutoTokenizer
+        import inspect
+        from transformers import AutoModel, AutoTokenizer, PreTrainedModel
 
+        dtype_kwarg = (
+            "dtype"
+            if "dtype" in inspect.signature(PreTrainedModel.from_pretrained).parameters
+            else "torch_dtype"
+        )
         load_kwargs: dict = {
-            "dtype": torch_dtype,
+            dtype_kwarg: torch_dtype,
             "device_map": device_map,
         }
         if self.config.cache_dir:

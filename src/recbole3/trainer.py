@@ -641,7 +641,13 @@ class Trainer:
             return eval_dataloader
 
     @staticmethod
-    def _create_train_progress_bar(train_dataloader: DataLoader, *, epoch: int, max_epochs: int, disable: bool) -> Any:
+    def _create_train_progress_bar(
+        train_dataloader: DataLoader,
+        *,
+        epoch: int,
+        max_epochs: int,
+        disable: bool = False,
+    ) -> Any:
         description = f"[train:{epoch}/{max_epochs}]"
         try:
             from tqdm.auto import tqdm

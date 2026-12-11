@@ -193,15 +193,8 @@ class AgentCFTrainer(Trainer):
         if not all_eval_data:
             return {"metrics": {}}
 
-        # Concatenate all eval data
-        merged = RetrievalEvalData(
-            pred_item_ids=np.concatenate([d.pred_item_ids for d in all_eval_data], axis=0),
-            target_item_ids=np.concatenate([d.target_item_ids for d in all_eval_data], axis=0),
-            target_mask=np.concatenate([d.target_mask for d in all_eval_data], axis=0),
-        )
-
-        # Compute metrics
-        metrics = eval_method.compute_metrics(merged)
+        # Compute metrics across collected batches
+        metrics = eval_method.compute_metrics(all_eval_data)
         print(f"[agentcf:eval:{split}] metrics={metrics}")
 
         return {"metrics": metrics}
