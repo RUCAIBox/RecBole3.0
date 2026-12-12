@@ -154,7 +154,7 @@ trainer:
     exclude_history: false
 ```
 
-> **Tip:** Several model YAMLs default to `exclude_history: true` or `history_max_length: 50`. Always pass explicit overrides when running cross-model comparisons.
+> **Tip:** Built-in model YAMLs are pre-aligned with these defaults (`history_max_length: 20`, `exclude_history: false`); still pass explicit overrides when using custom configs or switching evaluation protocols.
 
 ---
 
