@@ -423,3 +423,6 @@ def test_minionerec_pipeline_smoke_uses_full_eval_and_writes_result(
     result_json = json.loads((output_dir / "result.json").read_text(encoding="utf-8"))
     assert result_json["checkpoint_path"] == str(output_dir / "checkpoint")
     assert MiniOneRecPipeline._build_eval_config(MiniOneRecConfig(topk=(5,), metrics=("recall",))).protocol == "full"
+    from recbole3.model.minionerec.trainer import _build_recbole_eval_trainer_config
+
+    assert _build_recbole_eval_trainer_config(MiniOneRecConfig(bf16=True)).mixed_precision is None

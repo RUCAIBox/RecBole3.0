@@ -261,7 +261,6 @@ class CARETrainer(Trainer):
                 _distributed_barrier()
                 print(f"[care-trainer] loaded best checkpoint before test: {best_checkpoint}")
 
-            self._reset_accelerator_state()
             print("[care-trainer] starting test evaluation via CAREModel.predict -> CARE.generate")
             test_result = self.evaluate(model, prepared_data, split="test")
             print("[care-trainer] finished test evaluation")

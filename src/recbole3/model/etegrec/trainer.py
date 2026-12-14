@@ -36,7 +36,7 @@ class ETEGRecTrainer(Trainer):
 
         ddp_kwargs = DistributedDataParallelKwargs(find_unused_parameters=True)
         return Accelerator(
-            mixed_precision=self.config.mixed_precision,
+            mixed_precision=self._resolve_accelerator_mixed_precision(),
             gradient_accumulation_steps=self.config.gradient_accumulation_steps,
             kwargs_handlers=[ddp_kwargs],
         )

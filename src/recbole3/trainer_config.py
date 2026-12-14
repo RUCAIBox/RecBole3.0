@@ -60,9 +60,14 @@ class TrainerConfig:
     shuffle: bool = field(default=True, metadata={"help": "Whether to shuffle train samples in the dataloader."})
     dataloader_num_workers: int = field(default=0, metadata={"help": "Worker count used by dataloaders."})
     pin_memory: bool = field(default=False, metadata={"help": "Whether dataloaders pin host memory."})
-    mixed_precision: Literal["no", "fp16", "bf16"] = field(
-        default="no",
-        metadata={"help": "Accelerate mixed precision mode."},
+    mixed_precision: Literal["no", "fp16", "bf16"] | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Accelerate mixed precision mode ('no', 'fp16', 'bf16'). "
+                "When None, inherits ACCELERATE_MIXED_PRECISION / existing AcceleratorState (defaulting to 'no')."
+            )
+        },
     )
     gradient_accumulation_steps: int = field(
         default=1,

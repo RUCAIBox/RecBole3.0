@@ -654,6 +654,9 @@ def _build_recbole_eval_trainer_config(config: MiniOneRecConfig) -> TrainerConfi
         shuffle=False,
         dataloader_num_workers=int(config.dataloader_num_workers),
         pin_memory=False,
+        # Inherit existing AcceleratorState (e.g. post-SFT/GRPO bf16/fp16) or
+        # accelerate launch env settings without causing precision conflicts.
+        mixed_precision=None,
         max_epochs=0,
         save_inference_results=bool(config.save_evaluation_predictions),
         eval=EvalConfig(

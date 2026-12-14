@@ -61,9 +61,6 @@ class RQVAETrainer(Trainer):
             if best_checkpoint:
                 state_dict = torch.load(best_checkpoint, map_location="cpu", weights_only=True)
                 model.load_state_dict(state_dict)
-            # fit() leaves AcceleratorState initialized; post-training evaluate() must
-            # create a fresh Accelerator so eval batches are placed on the model device.
-            self._reset_accelerator_state()
             test_result = self.evaluate(model, prepared_data, split="test")
 
             if (logger := getattr(self, "_logger", None)) is not None:

@@ -667,12 +667,9 @@ class ReaRecModel(BaseRetrievalModel):
     def _model_device(self) -> torch.device:
         """Return the device of the model parameters.
 
-        The framework's evaluation path may hand us batches that have not been
-        moved to the model device (specifically when ``Trainer.create_accelerator``
-        returns ``_ExistingAcceleratorEvalContext``, whose ``prepare`` is a no-op
-        and does not wrap the dataloader).  Forward / compute_loss / predict use
-        this helper to migrate batch tensors defensively so the model works
-        regardless of how the batch arrived.
+        Forward / compute_loss / predict use this helper to migrate batch
+        tensors defensively so the model works regardless of how batches arrive
+        (e.g., direct unit-test calls without ``accelerator.prepare``).
         """
         return next(self.parameters()).device
 

@@ -254,6 +254,19 @@ def test_etegrec_create_accelerator_enables_find_unused_parameters(monkeypatch: 
     assert len(kw["kwargs_handlers"]) == 1
     assert kw["kwargs_handlers"][0].kwargs == {"find_unused_parameters": True}
 
+    # When AcceleratorState is already initialized, reuse it (mixed_precision=None)
+    # while preserving DDP kwargs and warning on precision mismatch.
+    from accelerate.state import AcceleratorState
+
+    monkeypatch.setattr(AcceleratorState, "_shared_state", {"_mixed_precision": "bf16", "initialized": True})
+    with pytest.warns(UserWarning, match="AcceleratorState is already initialized"):
+        trainer.create_accelerator()
+    kw_reused = captured["kwargs"]
+    assert kw_reused["mixed_precision"] is None
+    assert kw_reused["gradient_accumulation_steps"] == 3
+    assert len(kw_reused["kwargs_handlers"]) == 1
+    assert kw_reused["kwargs_handlers"][0].kwargs == {"find_unused_parameters": True}
+
 
 # ---------------------------------------------------------------------------
 # Dataset, semantic embeddings, PCA, and path resolution

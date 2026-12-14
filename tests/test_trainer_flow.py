@@ -482,3 +482,53 @@ def test_base_trainer_builds_and_validates_optimizer_and_scheduler() -> None:
     )
     with pytest.raises(ValueError, match="Unknown torch scheduler"):
         bad_sched_trainer.build_scheduler(optimizer, num_training_steps=4, steps_per_epoch=2)
+
+
+def test_create_accelerator_reuses_existing_state_without_conflict() -> None:
+    import warnings
+
+    from accelerate import Accelerator
+    from accelerate.state import AcceleratorState
+
+    AcceleratorState._reset_state(reset_partial_state=True)
+    try:
+        # Simulate an upstream stage (e.g. HF Trainer / GRPO) that already initialized
+        # AcceleratorState with bf16 mixed precision.
+        initial = Accelerator(mixed_precision="bf16", cpu=True)
+        assert initial.mixed_precision == "bf16"
+
+        # Default mixed_precision=None silently inherits the active state.
+        default_cfg = TrainerConfig(eval=labeled_eval_config())
+        assert default_cfg.mixed_precision is None
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            reused_default = Trainer(default_cfg).create_accelerator()
+        assert isinstance(reused_default, Accelerator)
+        assert reused_default.mixed_precision == "bf16"
+        assert not [w for w in caught if "AcceleratorState is already initialized" in str(w.message)]
+
+        # Explicitly requesting a different mixed_precision warns and reuses the existing state
+        # instead of crashing with ValueError or returning a stub context.
+        with pytest.warns(UserWarning, match="AcceleratorState is already initialized"):
+            reused_mismatch = Trainer(
+                TrainerConfig(mixed_precision="no", eval=labeled_eval_config())
+            ).create_accelerator()
+        assert isinstance(reused_mismatch, Accelerator)
+        assert reused_mismatch.mixed_precision == "bf16"
+    finally:
+        AcceleratorState._reset_state(reset_partial_state=True)
+
+
+def test_create_accelerator_respects_env_when_mixed_precision_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    from accelerate import Accelerator
+    from accelerate.state import AcceleratorState
+
+    AcceleratorState._reset_state(reset_partial_state=True)
+    monkeypatch.setenv("ACCELERATE_USE_CPU", "true")
+    monkeypatch.setenv("ACCELERATE_MIXED_PRECISION", "bf16")
+    try:
+        accelerator = Trainer(TrainerConfig(eval=labeled_eval_config())).create_accelerator()
+        assert isinstance(accelerator, Accelerator)
+        assert accelerator.mixed_precision == "bf16"
+    finally:
+        AcceleratorState._reset_state(reset_partial_state=True)

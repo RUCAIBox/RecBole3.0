@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import inspect
 import time
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from contextlib import contextmanager
-from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 import torch
 from torch.optim import Optimizer
@@ -67,28 +67,27 @@ class Trainer:
         self._logger.log_dataset_info(prepared_data)
         self._logger.log_model_info(model)
 
-    @staticmethod
-    def _reset_accelerator_state() -> None:
-        try:
-            from accelerate.state import AcceleratorState
-        except ModuleNotFoundError:
-            return
+    def _resolve_accelerator_mixed_precision(self) -> str | None:
+        from accelerate.state import AcceleratorState
 
-        shared_state = getattr(AcceleratorState, "_shared_state", None)
-        reset_state = getattr(AcceleratorState, "_reset_state", None)
-        if shared_state and callable(reset_state):
-            reset_state()
+        requested = self.config.mixed_precision
+        if not AcceleratorState._shared_state:
+            return requested
+
+        existing = getattr(AcceleratorState(), "mixed_precision", None)
+        if requested is not None and existing is not None and requested != existing:
+            warnings.warn(
+                f"AcceleratorState is already initialized with mixed_precision={existing!r}; "
+                f"reusing existing state instead of requested mixed_precision={requested!r}.",
+                stacklevel=3,
+            )
+        return None
 
     def create_accelerator(self) -> Any:
         from accelerate import Accelerator
-        from accelerate.state import AcceleratorState
-
-        # # GRPO 等流程在 accelerate launch 下已初始化 AcceleratorState；再 new Accelerator() 会报错。
-        # if AcceleratorState._shared_state:
-        #     return _ExistingAcceleratorEvalContext()
 
         return Accelerator(
-            mixed_precision=self.config.mixed_precision,
+            mixed_precision=self._resolve_accelerator_mixed_precision(),
             gradient_accumulation_steps=self.config.gradient_accumulation_steps,
         )
 
@@ -350,9 +349,6 @@ class Trainer:
             if best_checkpoint:
                 state_dict = torch.load(best_checkpoint, map_location="cpu", weights_only=True)
                 model.load_state_dict(state_dict)
-            # fit() leaves AcceleratorState initialized; post-training evaluate() must
-            # create a fresh Accelerator so eval batches are placed on the model device.
-            self._reset_accelerator_state()
             print("[trainer] starting test evaluation")
             test_result = self.evaluate(model, prepared_data, split="test")
             print("[trainer] finished test evaluation")
@@ -662,49 +658,6 @@ class Trainer:
         if not values:
             return None
         return float(sum(values) / len(values))
-
-
-class _ExistingAcceleratorEvalContext:
-    """Evaluation helper when AcceleratorState is already initialized (e.g. post-GRPO on rank 0)."""
-
-    @property
-    def device(self) -> torch.device:
-        from accelerate.state import AcceleratorState
-
-        return AcceleratorState().device
-
-    @property
-    def is_main_process(self) -> bool:
-        from accelerate import PartialState
-
-        return PartialState().is_main_process
-
-    def wait_for_everyone(self) -> None:
-        import torch.distributed as distributed
-
-        if distributed.is_available() and distributed.is_initialized():
-            distributed.barrier()
-
-    def prepare(self, *args: Any) -> Any:
-        if len(args) == 1:
-            return args[0]
-        model, dataloader = args
-        return model, dataloader
-
-    @staticmethod
-    def unwrap_model(model: Any) -> Any:
-        return model
-
-    @contextmanager
-    def accumulate(self, model: Any) -> Iterator[None]:
-        yield
-
-    def backward(self, loss: torch.Tensor, **kwargs: Any) -> None:
-        loss.backward(**kwargs)
-
-    @staticmethod
-    def print(*args: Any, **kwargs: Any) -> None:
-        print(*args, **kwargs)
 
 
 __all__ = [
