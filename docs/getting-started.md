@@ -105,11 +105,13 @@ All artifacts are written under `runtime.output_dir` (defaults to `outputs/${mod
 
 ## 3. Built-in Datasets
 
-All 6 registered datasets live in [`DATASET_TABLE`](../src/recbole3/dataset/__init__.py) with YAML defaults in [`configs/dataset/`](../configs/dataset/):
+Registered datasets live in [`DATASET_TABLE`](../src/recbole3/dataset/__init__.py) with YAML defaults in [`configs/dataset/`](../configs/dataset/):
 
 | Dataset | Task | Default Split | Data Source & Key Options |
 |---|---|---|---|
 | `amazon2023_retrieval` | Retrieval | Per-user chronological LOO | Amazon Reviews 2023 (`download_source`: `modelscope` or `huggingface`; `category`: default `Musical_Instruments`; `kcore`: `5core`/`full`; `metadata_mode`: `sentence`/`fields`/`none`) |
+| `r2ec_instruments` | Retrieval | Fixed global 80/10/10 | Musical Instruments, 27,498 / 3,437 / 3,438 requests |
+| `r2ec_games` | Retrieval | Fixed global 80/10/10 | Video Games, 50,801 / 6,350 / 6,351 requests |
 | `amazon2014_retrieval` | Retrieval | Per-user chronological LOO | Amazon Reviews 2014 (`download_source`: `snap`; `category`: default `Beauty`; `metadata_mode`: `sentence`/`fields`/`none`) |
 | `ml100k_retrieval` | Retrieval | Per-user chronological LOO | Local preprocessed MovieLens-100K pickle (`mapping_source`) |
 | `avazu_ctr` | Ranking | Global chronological ratio | Local Avazu CTR CSVs (`train_path`, `valid_path`, `test_path`, `hash_size`) |
@@ -121,6 +123,44 @@ Common dataset options:
 - `dataset.refresh_cache=true`: force rebuilding parser caches.
 - `dataset.metadata_mode=none`: skip item metadata download when only interaction IDs are needed.
 - `dataset.split`: controls `strategy` (`leave_one_out` or `ratio`), `order` (`chronological` or `random`), `per_user`, holdout counts (`valid_holdout_num`, `test_holdout_num`), or split weights (`train_ratio`, `valid_ratio`, `test_ratio`).
+
+### R²ec time splits
+
+The [R²ec splits](https://papers.neurips.cc/paper_files/paper/2025/hash/5a05d477fef5a43c805d3377700efa40-Abstract-Conference.html)
+use Amazon Reviews 2023 5-core ratings and metadata. The parser downloads and
+verifies both files on first use. Alternatively, point `dataset.source_path`
+at a directory containing the two original gzip files or a prepared RRec
+`DatasetDict` with `train`, `valid`, `test` and `item_info` (requires `.[huggingface]`).
+Each request has up to 20 prior items. Splits follow global target time.
+The same category under `amazon2023_retrieval` uses a different split.
+
+Use `dataset=r2ec_instruments` or `dataset=r2ec_games` without `dataset.category`.
+Keep `dataset.metadata_mode=fields` and the fixed split for both datasets,
+including when a model uses only item IDs.
+[BIGRec](models/llm/bigrec.md) fills missing titles from the brand or store
+and model number to keep catalog IDs stable. These runs score the full test split.
+
+```bash
+python -m recbole3.run dataset=r2ec_instruments model=bigrec model.sample_num=1024 \
+  model.eval_user_num=-1 model.num_train_epochs=12 model.learning_rate=1e-4 model.history_max_length=10 \
+  runtime.output_dir=outputs/bigrec_r2ec_instruments
+python -m recbole3.run dataset=r2ec_games model=bigrec model.sample_num=1024 \
+  model.eval_user_num=-1 runtime.output_dir=outputs/bigrec_r2ec_games
+```
+
+For [MiniOneRec](models/generative/minionerec.md), reuse TIGER's RQ-VAE codes
+with the same zero-based item IDs in MiniOneRec format, or build a map as below.
+Keep that map across stages. GRPO uses each row's target even when histories
+repeat. Set `model.exclude_history=true` for beam-50 retrieval.
+
+```bash
+python -m recbole3.run dataset=r2ec_games model=rqvae model.text_field=title \
+  model.sid_output_format=minionerec_index model.sid_output_file=item.index.json \
+  runtime.output_dir=outputs/rqvae_games
+python -m recbole3.run dataset=r2ec_games model=minionerec model.pipeline_stage=sft \
+  model.sid_file=outputs/rqvae_games/item.index.json model.exclude_history=true \
+  runtime.output_dir=outputs/minionerec_games_sft
+```
 
 ### Shared Candidate Generation
 

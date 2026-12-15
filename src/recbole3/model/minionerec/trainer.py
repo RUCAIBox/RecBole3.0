@@ -27,6 +27,7 @@ from recbole3.model.minionerec.logits import (
     MiniOneRecConstrainedLogitsProcessor,
     build_minionerec_prefix_allowed_tokens,
 )
+from recbole3.model.sequential import HISTORY_ITEM_IDS
 from recbole3.trainer import Trainer
 from recbole3.trainer_config import TrainerConfig
 
@@ -544,7 +545,7 @@ class MiniOneRecGenerationCollator(BaseCollator):
         return _collate_generation_features(features, self.tokenizer)
 
     def _encode_record(self, record: dict[str, Any]) -> dict[str, list[int]]:
-        history_item_ids = tuple(int(item_id) for item_id in (record.get(SEEN_ITEM_IDS) or ()))
+        history_item_ids = record.get(HISTORY_ITEM_IDS, record.get(SEEN_ITEM_IDS) or ())
         user_input = _generation_user_input(self.config, self.codec, history_item_ids)
         prompt = _generate_prompt(user_input, output="")
         tokens = self.adapter.encode(MINIONEREC_SEQREC_INSTRUCTION, bos=True, eos=False)

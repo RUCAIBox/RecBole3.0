@@ -31,6 +31,13 @@ from recbole3.dataset.amazon2023 import (
     Amazon2023RetrievalDataset,
     Amazon2023RetrievalParser,
 )
+from recbole3.dataset.amazon2023.r2ec import (
+    R2ecDataset,
+    R2ecDatasetConfig,
+    R2ecGamesConfig,
+    R2ecInstrumentsConfig,
+    R2ecParser,
+)
 from recbole3.dataset.ml100k import (
     ML100KRetrievalConfig,
     ML100KRetrievalDataset,
@@ -91,6 +98,14 @@ DATASET_TABLE: dict[str, DatasetSpec] = {
         dataset_cls=ML100KRetrievalDataset,
         config_cls=ML100KRetrievalConfig,
     ),
+    "r2ec_instruments": DatasetSpec(
+        dataset_cls=R2ecDataset,
+        config_cls=R2ecInstrumentsConfig,
+    ),
+    "r2ec_games": DatasetSpec(
+        dataset_cls=R2ecDataset,
+        config_cls=R2ecGamesConfig,
+    ),
 }
 
 
@@ -125,6 +140,11 @@ __all__ = [
     "ML100KRetrievalConfig",
     "ML100KRetrievalDataset",
     "ML100KRetrievalParser",
+    "R2ecDataset",
+    "R2ecDatasetConfig",
+    "R2ecGamesConfig",
+    "R2ecInstrumentsConfig",
+    "R2ecParser",
     "BaseDatasetParser",
     "BaseTaskDataset",
     "CANDIDATE_ITEM_IDS",

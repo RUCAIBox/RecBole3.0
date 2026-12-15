@@ -69,10 +69,9 @@ class BIGRecPipeline(Pipeline):
 
         # ── Dataset ────────────────────────────────────────────────────────────
         dataset_name = require_component_name(dataset_cfg, "dataset")
-        if dataset_name != "amazon2023_retrieval":
+        if dataset_name not in {"amazon2023_retrieval", "r2ec_instruments", "r2ec_games"}:
             raise ValueError(
-                "BIGRec currently requires Amazon Reviews 2023 retrieval data "
-                "because grounding is title-only. Use dataset=amazon2023_retrieval "
+                "BIGRec requires amazon2023_retrieval, r2ec_instruments or r2ec_games "
                 f"with metadata_mode='fields'; got dataset={dataset_name!r}."
             )
         metadata_mode = str(dataset_cfg.get("metadata_mode", "")).strip()

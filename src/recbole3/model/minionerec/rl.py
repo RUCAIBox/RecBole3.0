@@ -23,7 +23,7 @@ from recbole3.model.minionerec.logits import (
     MiniOneRecConstrainedLogitsProcessor,
     build_minionerec_prefix_allowed_tokens,
 )
-from recbole3.model.minionerec.rewards import RewardFunc, normalize_minionerec_rule_text
+from recbole3.model.minionerec.rewards import MiniOneRecReward, RewardFunc, normalize_minionerec_rule_text
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,7 +168,12 @@ class MiniOneRecGRPOTrainer(Trainer):
             completion_ids,
             base_model=self.minionerec_config.model_name_or_path or self.minionerec_config.model_checkpoint_path or "",
         )
-        rewards = self._compute_rewards(prompts_text, completions_text, device=prompt_ids.device)
+        # Identical prompts may have different targets, including across train and validation.
+        if isinstance(inputs, dict):
+            targets = inputs.get("completion")
+        else:
+            targets = [row["completion"] for row in inputs] if inputs and "completion" in inputs[0] else None
+        rewards = self._compute_rewards(prompts_text, completions_text, targets=targets, device=prompt_ids.device)
         gathered_rewards = self.accelerator.gather(rewards)
         grouped_rewards = gathered_rewards.view(-1, self.num_generations)
         mean_grouped_rewards = grouped_rewards.mean(dim=1).repeat_interleave(self.num_generations, dim=0)
@@ -343,14 +348,16 @@ class MiniOneRecGRPOTrainer(Trainer):
             has_allowed_semantic_ids=True,
         )
 
-    def _compute_rewards(self, prompts: list[str], completions: list[str], *, device: torch.device) -> torch.Tensor:
+    def _compute_rewards(
+        self, prompts: list[str], completions: list[str], *, device: torch.device, targets: list[str] | None = None
+    ) -> torch.Tensor:
         reward_values = torch.zeros(len(prompts), len(self.reward_funcs), dtype=torch.float32, device=device)
         for index, reward_func in enumerate(self.reward_funcs):
-            reward_values[:, index] = torch.tensor(
-                reward_func(prompts, completions),
-                dtype=torch.float32,
-                device=device,
-            )
+            if isinstance(reward_func, MiniOneRecReward) and targets is not None:
+                values = reward_func.score(targets, completions)
+            else:
+                values = reward_func(prompts, completions)
+            reward_values[:, index] = torch.tensor(values, dtype=torch.float32, device=device)
         self._record_completion_validity(completions)
         return reward_values.sum(dim=1)
 
