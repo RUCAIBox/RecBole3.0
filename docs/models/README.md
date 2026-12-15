@@ -1,6 +1,6 @@
 # Models
 
-RecBole3.0 currently registers **22 models** in [`MODEL_TABLE`](../../src/recbole3/model/__init__.py), organized into five paradigm subdirectories:
+RecBole3.0 registers its models in [`MODEL_TABLE`](../../src/recbole3/model/__init__.py), organized into five paradigm subdirectories:
 
 - `generative/` — Generative Recommendation (Semantic ID tokenizers & generative recommenders)
 - `scaling/` — Scaling-based Recommendation (Sequential & CTR scaling architectures)
@@ -52,6 +52,7 @@ Every model has a YAML config under [`configs/model/`](../../configs/model/) and
 | `llamarec` | `.[llamarec]` | Stage-1 retriever (`lrurec`, `auto_stage1=true`) + 4-bit QLoRA LLM ranker (`base_model`) | [`llamarec.yaml`](../../configs/model/llamarec.yaml) | [llamarec.md](llm/llamarec.md) |
 | `lrurec` | Core only | Standalone sequential retriever / LlamaRec Stage-1 backbone | [`lrurec.yaml`](../../configs/model/lrurec.yaml) | [lrurec.md](llm/lrurec.md) |
 | `llm4rs` | Core only *(stdlib HTTP client)* | OpenAI-compatible API endpoint (`backend=openai`, or `identity` smoke) + candidate source (`random` / `bm25` / backbone); `point` / `pair` / `list` | [`llm4rs.yaml`](../../configs/model/llm4rs.yaml) | [llm4rs.md](llm/llm4rs.md) |
+| `r2ec` | `.[r2ec]` | Gemma-2-2B-IT RecPO or offline ranking evaluation | [`r2ec.yaml`](../../configs/model/r2ec.yaml) | [r2ec.md](llm/r2ec.md) |
 | `llmrank` | `.[llmrank]` | Inference-only reranker: candidate source (`random` / `bm25` / backbone) + `openai` (default) or `identity` backend | [`llmrank.yaml`](../../configs/model/llmrank.yaml) | [llmrank.md](llm/llmrank.md) |
 
 *(See also [LC-Rec](generative/lcrec.md) and [MiniOneRec](generative/minionerec.md) under Generative Recommendation.)*

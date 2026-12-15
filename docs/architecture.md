@@ -88,7 +88,7 @@ class ModelSpec:
     pipeline_cls: type[Pipeline] | LazyImport = Pipeline
 ```
 
-There is no auto-discovery: all 22 models are explicitly wired in `MODEL_TABLE` ([`src/recbole3/model/__init__.py`](../src/recbole3/model/__init__.py)). See [Model Index](models/README.md) for the full catalog organized across the 5 paradigms.
+All models are explicitly wired in [`MODEL_TABLE`](../src/recbole3/model/__init__.py). See the [Model Index](models/README.md) for the full catalog.
 
 ---
 

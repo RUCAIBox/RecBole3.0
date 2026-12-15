@@ -121,6 +121,7 @@ from recbole3.model.rpg import (
     RPGTrainer,
     RPGTrainerConfig,
 )
+from recbole3.model.r2ec import R2ecConfig
 from recbole3.model.rqvae import (
     RQVAEConfig,
     RQVAEModel,
@@ -168,6 +169,11 @@ MODEL_TABLE: dict[str, ModelSpec] = {
         model_cls=LazyImport("transformers", "PreTrainedModel"),
         config_cls=BIGRecConfig,
         pipeline_cls=LazyImport("recbole3.model.bigrec.pipeline", "BIGRecPipeline"),
+    ),
+    "r2ec": ModelSpec(
+        model_cls=LazyImport("recbole3.model.r2ec.model", "R2ecModel"),
+        config_cls=R2ecConfig,
+        pipeline_cls=LazyImport("recbole3.model.r2ec.pipeline", "R2ecPipeline"),
     ),
     "agentcf": ModelSpec(
         model_cls=AgentCFModel,
@@ -358,6 +364,7 @@ __all__ = [
     "AgentCFPPTrainerConfig",
     "BaseCollator",
     "BIGRecConfig",
+    "R2ecConfig",
     "ReaRecConfig",
     "ReaRecModel",
     "ReaRecModelDataset",
