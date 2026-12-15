@@ -51,6 +51,21 @@ minionerec = [
   "transformers>=4.40",
   "trl>=0.15",
 ]
+r2ec = [
+  "torch==2.5.1",
+  "pandas==2.2.3",
+  "numpy==1.26.4",
+  "tokenizers==0.21.4",
+  "transformers==4.48.2",
+  "safetensors>=0.4.1",
+  "datasets==3.4.1",
+  "accelerate==1.6.0",
+  "peft==0.15.0",
+  "trl==0.16.1",
+  "deepspeed==0.15.4",
+  "vllm==0.7.3",
+  "bitsandbytes==0.45.3",
+]
 lc-rec = [
   "peft<0.19.0",
   "flash-attn",
@@ -87,6 +102,9 @@ care = [
 
 [tool.setuptools]
 package-dir = { "" = "src" }
+
+[tool.setuptools.package-data]
+"recbole3.model.r2ec" = ["zero2.yaml"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
