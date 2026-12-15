@@ -39,8 +39,8 @@ Our library includes algorithms covering five major categories:
 
 * **Generative Recommendation**: TIGER, LETTER, LC-Rec, ETEGRec, RPG, MiniOneRec, and CARE.
 * **Scaling-based Recommendation**: RankMixer, HSTU, and LSRM.
-* **Latent Reasoning Recommendation**: ReaRec, LARES, and CARE.
-* **LLM-based Recommendation**: LLMRank, LLM4RS, LlamaRec, LC-Rec, MiniOneRec, E4SRec, and BIGRec.
+* **Latent Reasoning Recommendation**: ReaRec, LARES, CARE, and ManCAR.
+* **LLM-based Recommendation**: LLMRank, LLM4RS, LlamaRec, LC-Rec, MiniOneRec, E4SRec, BIGRec, and R²ec.
 * **Agent-based Recommendation**: AgentCF, AgentCF++, and STARec.
 
 ## 3) The Team
@@ -122,3 +122,7 @@ If you find RecBole useful for your research or development, please cite the fol
   year      = {2022}
 }
 ```
+
+## Acknowledgements
+
+RecBole3.0 is built upon the collective efforts of the recommender systems research community. We sincerely thank the authors of all integrated algorithms for their pioneering research and open-source implementations, which inspired and informed our implementations in this library. Paper citations and upstream reference links are documented in the respective [model guides](docs/models/README.md). We also thank all contributors who help improve RecBole3.0.
