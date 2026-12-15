@@ -55,7 +55,7 @@ The data layer separates **source-specific parsing** from **task-level preparati
 - **Schema columns** (`dataset/utils.py`): `USER_ID`, `ITEM_ID`, `TIMESTAMP`, `LABEL`, `SEEN_ITEM_IDS`, `CANDIDATE_ITEM_IDS`. Extra columns from parsers (e.g., `title`, `metadata_text`, `overall`) are preserved end-to-end.
 - **Task inference**: `BaseTaskDataset.task` is `"ranking"` for `protocol="labeled"` and `"retrieval"` for `"full"` / `"sampled"`.
 - **Retrieval eval frames**: Built from positive interactions only. `seen_item_ids` stores first-seen unique histories carried across splits (`train` → `valid` → `test`). Under `sampled`, `candidate_item_ids` stores equal-width tuples with the target item first.
-- **Explicit registration**: All 6 built-in datasets (`amazon2023_retrieval`, `amazon2014_retrieval`, `ml100k_retrieval`, `avazu_ctr`, `agentcf`, `agentcfpp_cross`) are registered in `DATASET_TABLE` ([`src/recbole3/dataset/__init__.py`](../src/recbole3/dataset/__init__.py)).
+- **Explicit registration**: Every [built-in dataset](getting-started.md#3-built-in-datasets) is registered in `DATASET_TABLE` ([`src/recbole3/dataset/__init__.py`](../src/recbole3/dataset/__init__.py)).
 
 ---
 

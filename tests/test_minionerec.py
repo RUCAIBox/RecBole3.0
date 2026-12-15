@@ -284,6 +284,40 @@ def test_minionerec_reward_functions(reward_type: str, expected_count: int) -> N
         assert ranking[1] == 0.0 and ranking[0] < ranking[2] < 0.0
 
 
+def test_minionerec_rewards_use_each_rows_target_for_identical_prompts() -> None:
+    config = MiniOneRecConfig(rl_num_generations=2, rl_reward_type="ranking")
+    rule, ranking = build_minionerec_reward_functions(
+        config, prompt2history={"same": "history"}, history2target={"history": "validation"}
+    )
+    prompts = ["same"] * 4
+    completions = ["a", "b", "a", "b"]
+    targets = ["a", "a", "b", "b"]
+    assert rule.score(targets, completions) == [1, 0, 0, 1]
+    penalties = ranking.score(targets, completions)
+    assert penalties[0] == penalties[3] == 0 and penalties[2] < penalties[1] < 0
+
+
+def test_minionerec_grpo_preserves_custom_reward_signature() -> None:
+    pytest.importorskip("transformers")
+    pytest.importorskip("accelerate")
+    from recbole3.model.minionerec.rl import MiniOneRecGRPOTrainer
+
+    def custom(prompts, completions):
+        assert prompts == ["same", "same"] and completions == ["a", "a"]
+        return [0.0, 0.5]
+
+    (rule,) = build_minionerec_reward_functions(
+        MiniOneRecConfig(rl_reward_type="rule"), prompt2history={}, history2target={}
+    )
+    trainer = MiniOneRecGRPOTrainer.__new__(MiniOneRecGRPOTrainer)
+    trainer.reward_funcs = (rule, custom)
+    trainer._record_completion_validity = lambda _: None
+    rewards = trainer._compute_rewards(
+        ["same", "same"], ["a", "a"], targets=["a", "b"], device=torch.device("cpu")
+    )
+    assert rewards.tolist() == [1, 0.5]
+
+
 def test_minionerec_reward_normalization_and_grpo_defaults() -> None:
     text = " <1_0><2_0><3_0> \n"
     assert normalize_minionerec_rule_text(text) == "<1_0><2_0><3_0>"

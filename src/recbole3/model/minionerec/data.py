@@ -13,7 +13,7 @@ from torch.utils.data import ConcatDataset, Dataset
 
 from recbole3.dataset import FrameDataset, ITEM_ID, LABEL, SEEN_ITEM_IDS
 from recbole3.model.minionerec.config import MiniOneRecConfig
-from recbole3.model.sequential import build_history_item_ids
+from recbole3.model.sequential import HISTORY_ITEM_IDS, build_history_item_ids
 
 
 logger = logging.getLogger(__name__)
@@ -447,7 +447,8 @@ def build_sequence_sft_examples(
         raise ValueError("MiniOneRec retrieval evaluation requires eval records with seen_item_ids.")
     examples = []
     for record in eval_frame.to_dict("records"):
-        history_item_ids = tuple(int(item_id) for item_id in (record.get(SEEN_ITEM_IDS) or ()))
+        seen = tuple(int(item_id) for item_id in (record.get(SEEN_ITEM_IDS) or ()))
+        history_item_ids = record.get(HISTORY_ITEM_IDS, seen)
         if len(history_item_ids) < int(config.min_history_length):
             continue
         examples.append(
@@ -457,7 +458,7 @@ def build_sequence_sft_examples(
                 history_item_ids,
                 int(record[ITEM_ID]),
                 eval_prompt=eval_prompt,
-                seen_item_ids=history_item_ids,
+                seen_item_ids=seen,
             )
         )
     return examples

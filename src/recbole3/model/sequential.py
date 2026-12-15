@@ -43,6 +43,12 @@ def build_history_item_ids(
     history_item_ids: list[tuple[int, ...]] = []
     for record in records.to_dict("records"):
         user_id = int(record[USER_ID])
+        # A precomputed next-item request may include events that were never targets.
+        if HISTORY_ITEM_IDS in record:
+            history_state[user_id] = _truncate_history(
+                [int(item) for item in record[HISTORY_ITEM_IDS]],
+                history_max_length=normalized_history_max_length,
+            )
         user_history = history_state.setdefault(user_id, [])
         history_item_ids.append(tuple(user_history))
         if include_target(record):

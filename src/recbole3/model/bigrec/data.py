@@ -19,6 +19,7 @@ This module provides:
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -253,9 +254,9 @@ class BIGRecModelDataset(BaseSequentialModelDataset):
         """Filter untitled items, then inject sequential histories.
 
         BIGRec uses item titles as the only natural-language item identity in
-        both SFT targets and embedding grounding. Items without usable titles
-        are removed together with their interactions; remaining item ids are
-        compacted before RecBole3 rebuilds train/valid/test splits.
+        both SFT targets and embedding grounding. Resolve missing titles from
+        product metadata for fixed splits. Otherwise remove untitled items
+        and compact the catalog before rebuilding train/valid/test splits.
         """
         self._filter_items_without_titles(model_config=model_config)
         return super()._build_model_datasets(model_config=model_config)
@@ -274,6 +275,18 @@ class BIGRecModelDataset(BaseSequentialModelDataset):
         keep_mask = title_values != ""
         dropped_item_count = int((~keep_mask).sum())
         if dropped_item_count == 0:
+            return
+
+        # Dropping an item would invalidate the fixed R²ec histories and catalog IDs.
+        if self.config.name in {"r2ec_instruments", "r2ec_games"}:
+            for idx, row in item_table.loc[~keep_mask].iterrows():
+                details = json.loads(row.get("details") or "{}")
+                parts = (details.get("Brand") or row.get("store"), details.get("Item model number"))
+                text = " ".join(str(x).strip() for x in parts if x and str(x).strip().lower() not in {"none", "nan"})
+                if not text:
+                    raise ValueError(f"No title or product metadata for item {row[ITEM_ID]}.")
+                item_table.at[idx, title_col] = text
+            self._item_table = item_table
             return
 
         kept_item_table = item_table.loc[keep_mask].copy()
