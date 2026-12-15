@@ -1,0 +1,49 @@
+# @package _global_
+
+model:
+  name: mancar
+  history_max_length: 50
+  embedding_dim: 256
+  num_layers: 2
+  num_heads: 2
+  inner_size: 300
+  dropout: 0.5
+  hidden_act: gelu
+  rms_norm_eps: 1.0e-12
+  reason_step: 5
+  temperature: 1.0
+  pl_weight: 1.0
+  noise_factor: 0.1
+  trigger_num: 4
+  items_per_trigger: 7
+  swing_topk: 100
+  swing_alpha1: 5.0
+  swing_alpha2: 1.0
+  swing_beta: 0.3
+  swing_m: 10
+  swing_min_u: 2
+  graph_seed: 0
+  reference_mode: false
+
+trainer:
+  batch_size: 512
+  max_epochs: 100
+  monitor: ndcg@10
+  checkpoint:
+    save_best: true
+  early_stopping:
+    enabled: true
+    patience: 5
+    min_delta: 0.0
+  optimizer:
+    name: Adam
+    kwargs:
+      lr: 0.001
+  eval:
+    protocol: full
+    exclude_history: false
+    metrics:
+      - name: recall
+        ks: [5, 10]
+      - name: ndcg
+        ks: [5, 10]

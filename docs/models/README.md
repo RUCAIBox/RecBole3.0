@@ -38,6 +38,7 @@ Every model has a YAML config under [`configs/model/`](../../configs/model/) and
 | Model | Dependencies | Prerequisites / Workflow | Config | Guide |
 |---|---|---|---|---|
 | `rearec` | Core only *(or `.[hstu]` if `backbone=hstu`)* | `backbone=sasrec` or `backbone=hstu` (timestamps + `fbgemm-gpu`); `erl` / `prl` | [`rearec.yaml`](../../configs/model/rearec.yaml) | [rearec.md](reasoning/rearec.md) |
+| `mancar` | PyTorch ≥ 2.4 | Training-only Swing neighborhoods and fixed-step latent reasoning | [`mancar.yaml`](../../configs/model/mancar.yaml) | [mancar.md](reasoning/mancar.md) |
 | `lares` | Core only | Two-stage SL → RL (GRPO) custom trainer with test-time recurrence scaling | [`lares.yaml`](../../configs/model/lares.yaml) | [lares.md](reasoning/lares.md) |
 
 *(See also [CARE](generative/care.md) under Generative Recommendation.)*
