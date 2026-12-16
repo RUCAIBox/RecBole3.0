@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+import numpy as np
 import pandas as pd
 import torch
 
@@ -51,54 +52,67 @@ class _LSRMBaseCollator(BaseCollator):
         super().__init__(config, prepared_data)
         self.history_max_length = int(config.history_max_length)
 
-    def _records(self, feature_records: pd.DataFrame | Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    def _extract_histories_and_targets(
+        self,
+        feature_records: pd.DataFrame | Sequence[Mapping[str, Any]],
+        *,
+        include_targets: bool,
+    ) -> tuple[list[Sequence[int]], list[int] | None]:
         if isinstance(feature_records, pd.DataFrame):
-            return feature_records.to_dict("records")
-        return list(feature_records)
+            histories = (
+                [() if h is None else h for h in feature_records[HISTORY_ITEM_IDS].tolist()]
+                if len(feature_records)
+                else []
+            )
+            targets = (
+                feature_records[ITEM_ID].tolist()
+                if (include_targets and len(feature_records))
+                else ([] if include_targets else None)
+            )
+            return histories, targets
+        rows = list(feature_records)
+        histories = [() if record.get(HISTORY_ITEM_IDS) is None else record[HISTORY_ITEM_IDS] for record in rows]
+        targets = [int(record[ITEM_ID]) for record in rows] if include_targets else None
+        return histories, targets
 
 
 class LSRMTrainCollator(_LSRMBaseCollator):
     """Collate LSRM training records into next-token prediction batches."""
 
     def __call__(self, feature_records: pd.DataFrame | Sequence[Mapping[str, Any]]) -> dict[str, torch.Tensor]:
-        rows = self._records(feature_records)
-        all_input_ids: list[list[int]] = []
-        all_attention_mask: list[list[int]] = []
-        all_labels: list[list[int]] = []
-        all_history_lengths: list[int] = []
+        raw_histories, raw_targets = self._extract_histories_and_targets(feature_records, include_targets=True)
+        assert raw_targets is not None
+        batch_size = len(raw_histories)
+        max_hist = self.history_max_length
 
-        for record in rows:
-            history = tuple(int(item_id) for item_id in (record.get(HISTORY_ITEM_IDS) or ()))
-            target_item_id = int(record[ITEM_ID])
+        trimmed: list[Sequence[int]] = []
+        max_len = 0
+        for history in raw_histories:
+            seq = history[-max_hist:] if len(history) > max_hist else history
+            trimmed.append(seq)
+            if len(seq) > max_len:
+                max_len = len(seq)
 
-            item_seq = list(history)
-            if len(item_seq) > self.history_max_length:
-                item_seq = item_seq[-self.history_max_length:]
+        input_ids = np.full((batch_size, max_len), PAD_TOKEN, dtype=np.int64)
+        attention_mask = np.zeros((batch_size, max_len), dtype=np.int64)
+        labels = np.full((batch_size, max_len), LABEL_IGNORE, dtype=np.int64)
+        history_lengths = np.empty(batch_size, dtype=np.int64)
 
-            seq_len = len(item_seq)
-            # offset item ids by ITEM_ID_OFFSET (0 is padding)
-            input_ids = [item_id + ITEM_ID_OFFSET for item_id in item_seq]
-            attention_mask = [1] * seq_len
-
-            # Only compute loss at the last position (target item)
-            labels = [LABEL_IGNORE] * (seq_len - 1) + [target_item_id + ITEM_ID_OFFSET]
-
-            all_input_ids.append(input_ids)
-            all_attention_mask.append(attention_mask)
-            all_labels.append(labels)
-            all_history_lengths.append(seq_len)
-
-        # pad to max length in batch
-        max_len = max(len(ids) for ids in all_input_ids) if all_input_ids else 0
-        padded_input_ids = [ids + [PAD_TOKEN] * (max_len - len(ids)) for ids in all_input_ids]
-        padded_attention_mask = [mask + [0] * (max_len - len(mask)) for mask in all_attention_mask]
-        padded_labels = [labs + [LABEL_IGNORE] * (max_len - len(labs)) for labs in all_labels]
+        for row_idx, (seq, target_item_id) in enumerate(zip(trimmed, raw_targets)):
+            seq_len = len(seq)
+            history_lengths[row_idx] = seq_len
+            if seq_len > 0:
+                input_ids[row_idx, :seq_len] = seq
+                input_ids[row_idx, :seq_len] += ITEM_ID_OFFSET
+                attention_mask[row_idx, :seq_len] = 1
+                # Only compute loss at the last position (target item)
+                labels[row_idx, seq_len - 1] = int(target_item_id) + ITEM_ID_OFFSET
 
         return {
-            "input_ids": torch.tensor(padded_input_ids, dtype=torch.long),
-            "attention_mask": torch.tensor(padded_attention_mask, dtype=torch.long),
-            "labels": torch.tensor(padded_labels, dtype=torch.long),
-            "history_lengths": torch.tensor(all_history_lengths, dtype=torch.long),
+            "input_ids": torch.from_numpy(input_ids),
+            "attention_mask": torch.from_numpy(attention_mask),
+            "labels": torch.from_numpy(labels),
+            "history_lengths": torch.from_numpy(history_lengths),
         }
 
 
@@ -106,32 +120,34 @@ class LSRMEvalCollator(_LSRMBaseCollator):
     """Collate LSRM evaluation records into padded history tensors."""
 
     def __call__(self, feature_records: pd.DataFrame | Sequence[Mapping[str, Any]]) -> dict[str, torch.Tensor]:
-        rows = self._records(feature_records)
-        all_input_ids: list[list[int]] = []
-        all_attention_mask: list[list[int]] = []
-        all_history_lengths: list[int] = []
+        raw_histories, _ = self._extract_histories_and_targets(feature_records, include_targets=False)
+        batch_size = len(raw_histories)
+        max_hist = self.history_max_length
 
-        for record in rows:
-            history = tuple(int(item_id) for item_id in (record.get(HISTORY_ITEM_IDS) or ()))
-            if len(history) > self.history_max_length:
-                history = history[-self.history_max_length:]
+        trimmed: list[Sequence[int]] = []
+        max_len = 0
+        for history in raw_histories:
+            seq = history[-max_hist:] if len(history) > max_hist else history
+            trimmed.append(seq)
+            if len(seq) > max_len:
+                max_len = len(seq)
 
-            seq_len = len(history)
-            input_ids = [item_id + ITEM_ID_OFFSET for item_id in history]
-            attention_mask = [1] * seq_len
+        input_ids = np.full((batch_size, max_len), PAD_TOKEN, dtype=np.int64)
+        attention_mask = np.zeros((batch_size, max_len), dtype=np.int64)
+        history_lengths = np.empty(batch_size, dtype=np.int64)
 
-            all_input_ids.append(input_ids)
-            all_attention_mask.append(attention_mask)
-            all_history_lengths.append(seq_len)
-
-        max_len = max(len(ids) for ids in all_input_ids) if all_input_ids else 0
-        padded_input_ids = [ids + [PAD_TOKEN] * (max_len - len(ids)) for ids in all_input_ids]
-        padded_attention_mask = [mask + [0] * (max_len - len(mask)) for mask in all_attention_mask]
+        for row_idx, seq in enumerate(trimmed):
+            seq_len = len(seq)
+            history_lengths[row_idx] = seq_len
+            if seq_len > 0:
+                input_ids[row_idx, :seq_len] = seq
+                input_ids[row_idx, :seq_len] += ITEM_ID_OFFSET
+                attention_mask[row_idx, :seq_len] = 1
 
         return {
-            "input_ids": torch.tensor(padded_input_ids, dtype=torch.long),
-            "attention_mask": torch.tensor(padded_attention_mask, dtype=torch.long),
-            "history_lengths": torch.tensor(all_history_lengths, dtype=torch.long),
+            "input_ids": torch.from_numpy(input_ids),
+            "attention_mask": torch.from_numpy(attention_mask),
+            "history_lengths": torch.from_numpy(history_lengths),
         }
 
 

@@ -122,3 +122,88 @@ def test_lsrm_trainer_cpu_smoke(tmp_path: Path) -> None:
     result = trainer.run(model, lsrm_data, output_dir=tmp_path)
     assert len(result["fit"]["train_history"]) == 1
     assert "recall@3" in result["test"]["metrics"]
+
+
+def test_lsrm_last_token_projection_matches_full_sequence_loss_grads_and_predict() -> None:
+    pytest.importorskip("transformers")
+    prepared = StubDataset(StubDatasetConfig()).prepare(eval_config=full_eval_config())
+    cfg = LSRMConfig(
+        history_max_length=4,
+        n_embd=16,
+        n_layer=2,
+        n_head=2,
+        n_inner=32,
+        resid_pdrop=0.0,
+        embd_pdrop=0.0,
+        attn_pdrop=0.0,
+    )
+    lsrm_data = LSRMModelDataset.from_task_dataset(prepared, model_config=cfg)
+
+    torch.manual_seed(7)
+    fast_model = LSRMModel(cfg)
+    fast_model.ensure_initialized(lsrm_data)
+
+    ref_model = LSRMModel(cfg)
+    ref_model.ensure_initialized(lsrm_data)
+    ref_model.load_state_dict(fast_model.state_dict())
+
+    # Mixed sequence lengths to exercise both padding and varying last-token indices.
+    mixed = pd.DataFrame(
+        [
+            {ITEM_ID: 3, HISTORY_ITEM_IDS: (0, 1, 2)},
+            {ITEM_ID: 5, HISTORY_ITEM_IDS: (4,)},
+            {ITEM_ID: 7, HISTORY_ITEM_IDS: (1, 6)},
+        ]
+    )
+    batch = LSRMTrainCollator(cfg, lsrm_data)(mixed)
+
+    # Fast path: last-token lm_head projection -> 2D logits (B, V).
+    fast_outputs = fast_model.forward(batch)
+    assert fast_outputs["logits"].shape == (3, lsrm_data.get_num_items() + 2)
+    fast_loss = fast_model.compute_loss(batch, fast_outputs)
+    fast_loss.backward()
+
+    # Reference path: full-sequence GPT2LMHeadModel forward -> 3D logits (B, L, V).
+    ref_full_logits = ref_model.gpt2(
+        input_ids=batch["input_ids"],
+        attention_mask=batch["attention_mask"],
+    ).logits
+    ref_loss = ref_model.compute_loss(batch, {"logits": ref_full_logits})
+    ref_loss.backward()
+
+    # Exact numerical equivalence on logits, loss, and every parameter gradient.
+    last_idx = (batch["history_lengths"] - 1).view(-1, 1, 1).expand(-1, 1, ref_full_logits.shape[-1])
+    ref_last_logits = ref_full_logits.gather(dim=1, index=last_idx).squeeze(1)
+    assert torch.allclose(fast_outputs["logits"], ref_last_logits, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(fast_loss, ref_loss, atol=1e-6, rtol=1e-6)
+    for (name, fast_param), (_, ref_param) in zip(
+        fast_model.named_parameters(),
+        ref_model.named_parameters(),
+        strict=True,
+    ):
+        assert fast_param.grad is not None and ref_param.grad is not None, f"Missing grad for {name}"
+        assert torch.allclose(fast_param.grad, ref_param.grad, atol=1e-5, rtol=1e-5), f"Grad mismatch for {name}"
+
+    # Exact equivalence on full & sampled prediction (with exclusion mask).
+    fast_model.eval()
+    ref_model.eval()
+    eval_batch = LSRMEvalCollator(cfg, lsrm_data)(mixed)
+    exclude_ids = torch.tensor([[0, 1], [4, 0], [1, 6]], dtype=torch.long)
+    exclude_mask = torch.tensor([[True, True], [True, False], [True, True]], dtype=torch.bool)
+    cands = torch.tensor([[2, 3, 5], [0, 5, 7], [2, 4, 7]], dtype=torch.long)
+    with torch.no_grad():
+        fast_full = fast_model.predict(eval_batch, k=4, exclude_item_ids=exclude_ids, exclude_mask=exclude_mask)
+        fast_sampled = fast_model.predict(eval_batch, k=2, candidate_item_ids=cands)
+
+        ref_orig_forward = ref_model.forward
+        ref_model.forward = lambda b: {  # type: ignore[method-assign]
+            "logits": ref_model.gpt2(input_ids=b["input_ids"], attention_mask=b["attention_mask"]).logits
+        }
+        try:
+            ref_full = ref_model.predict(eval_batch, k=4, exclude_item_ids=exclude_ids, exclude_mask=exclude_mask)
+            ref_sampled = ref_model.predict(eval_batch, k=2, candidate_item_ids=cands)
+        finally:
+            ref_model.forward = ref_orig_forward  # type: ignore[method-assign]
+
+    assert fast_full.tolist() == ref_full.tolist()
+    assert fast_sampled.tolist() == ref_sampled.tolist()

@@ -57,6 +57,17 @@ class LSRMModel(BaseRetrievalModel):
         return LSRMEvalCollator(self.config, prepared_data=prepared_data)
 
     def forward(self, batch: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        if "history_lengths" in batch:
+            hidden_states = self.gpt2.transformer(
+                input_ids=batch["input_ids"],
+                attention_mask=batch["attention_mask"],
+            ).last_hidden_state
+            history_lengths = batch["history_lengths"].to(dtype=torch.long, device=hidden_states.device)
+            last_indices = (history_lengths - 1).clamp(min=0)
+            batch_indices = torch.arange(hidden_states.shape[0], device=hidden_states.device)
+            last_hidden = hidden_states[batch_indices, last_indices]
+            return {"logits": self.gpt2.lm_head(last_hidden)}
+
         outputs = self.gpt2(
             input_ids=batch["input_ids"],
             attention_mask=batch["attention_mask"],
@@ -64,9 +75,16 @@ class LSRMModel(BaseRetrievalModel):
         return {"logits": outputs.logits}
 
     def compute_loss(self, batch: Mapping[str, torch.Tensor], outputs: dict[str, torch.Tensor]) -> torch.Tensor:
-        logits = outputs["logits"].view(-1, outputs["logits"].shape[-1])
-        labels = batch["labels"].view(-1)
-        return self.loss_fct(logits, labels)
+        logits = outputs["logits"]
+        labels = batch["labels"]
+        if logits.ndim == 2:
+            if labels.ndim == 2:
+                history_lengths = batch["history_lengths"].to(dtype=torch.long, device=labels.device)
+                last_indices = (history_lengths - 1).clamp(min=0)
+                batch_indices = torch.arange(labels.shape[0], device=labels.device)
+                labels = labels[batch_indices, last_indices]
+            return self.loss_fct(logits, labels.view(-1))
+        return self.loss_fct(logits.view(-1, logits.shape[-1]), labels.view(-1))
 
     def predict(
         self,
@@ -79,13 +97,13 @@ class LSRMModel(BaseRetrievalModel):
     ) -> torch.Tensor:
         outputs = self.forward(model_inputs)
         logits = outputs["logits"]
-        history_lengths = model_inputs["history_lengths"].to(dtype=torch.long, device=logits.device)
-
-        # gather logits at the last valid position of each sequence
-        # history_lengths is the length of input_ids (for eval, this is just history length)
-        # we need the logits at position history_lengths - 1 (last real token)
-        gather_index = (history_lengths - 1).clamp(min=0).view(-1, 1, 1).expand(-1, 1, logits.shape[-1])
-        last_logits = logits.gather(dim=1, index=gather_index).squeeze(1)
+        if logits.ndim == 3:
+            history_lengths = model_inputs["history_lengths"].to(dtype=torch.long, device=logits.device)
+            # gather logits at the last valid position of each sequence
+            gather_index = (history_lengths - 1).clamp(min=0).view(-1, 1, 1).expand(-1, 1, logits.shape[-1])
+            last_logits = logits.gather(dim=1, index=gather_index).squeeze(1)
+        else:
+            last_logits = logits.clone()
 
         if candidate_item_ids is not None:
             candidate_item_ids = candidate_item_ids.to(device=logits.device, dtype=torch.long)
