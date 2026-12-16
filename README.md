@@ -7,10 +7,12 @@
 [![Home](https://img.shields.io/badge/Home-RecBole-red)](https://github.com/RUCAIBox/RecBole)
 [![arXiv](https://img.shields.io/badge/arXiv-RecBole-%23B21B1B)](https://arxiv.org/abs/2206.07351)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/RUCAIBox/RecBole3.0/blob/main/examples/recbole3_demo.ipynb)
 
-[RecBole 1.0] | [HomePage] | [Datasets] | [Paper] 
+[RecBole 1.0] | [RecBole 2.0] | [HomePage] | [Datasets] | [Paper]
 
 [RecBole 1.0]: https://github.com/RUCAIBox/RecBole
+[RecBole 2.0]: https://github.com/RUCAIBox/RecBole2.0
 [HomePage]: https://recbole.io/
 [Datasets]: https://github.com/RUCAIBox/RecDatasets
 [Paper]: https://arxiv.org/abs/2206.07351
@@ -33,7 +35,27 @@ RecBole3.0 currently supports representative models across 5 emerging paradigms,
 * **Configurable Pipelines for Reproducible Experimentation**: 
 RecBole3.0 enables flexible composition of datasets, models, trainers, and evaluators through configuration for consistent and reproducible experimentation across recommendation paradigms.
 
-## 2) Implemented Models
+## 2) Quick Start
+
+```bash
+git clone https://github.com/RUCAIBox/RecBole3.0.git
+cd RecBole3.0
+pip install -e ".[huggingface,hstu]"
+
+# Single-GPU execution
+python -m recbole3.run dataset=amazon2023_retrieval model=hstu \
+  dataset.download_source=huggingface dataset.category=Musical_Instruments \
+  trainer.max_epochs=100 trainer.batch_size=128 runtime.device=cuda:0
+
+# Multi-GPU execution
+accelerate launch --num_processes 4 -m recbole3.run \
+  dataset=amazon2023_retrieval model=hstu \
+  dataset.download_source=huggingface runtime.device=auto
+```
+
+See [Getting Started](docs/getting-started.md) for optional dependency extras and dataset options, or try the interactive [Colab Demo](https://colab.research.google.com/github/RUCAIBox/RecBole3.0/blob/main/examples/recbole3_demo.ipynb).
+
+## 3) Implemented Models
 
 Our library includes algorithms covering five major categories:
 
@@ -43,52 +65,103 @@ Our library includes algorithms covering five major categories:
 * **LLM-based Recommendation**: LLMRank, LLM4RS, LlamaRec, LC-Rec, MiniOneRec, E4SRec, BIGRec, and R²ec.
 * **Agent-based Recommendation**: AgentCF, AgentCF++, and STARec.
 
-## 3) The Team
+## 4) The Team
 
-RecBole3.0 is developed and maintained by members from [RUCAIBox](http://aibox.ruc.edu.cn/), the main developers are Enze Liu ([@BishopLiu](https://github.com/BishopLiu)), Zhuoxuan Li ([@ZhuoxuanLi-CS](https://github.com/ZhuoxuanLi-CS)), Dongze Wu ([@Joyful-bh](https://github.com/Joyful-bh)), Jiale Xu ([@JialeXu627](https://github.com/JialeXu627)), Xiaolei Wang ([@wxl1999](https://github.com/wxl1999)), Bowen Zheng ([@zhengbw0324](https://github.com/zhengbw0324)), Bingqian Li ([@Fotiligner](https://github.com/Fotiligner)), Kesha Ou ([@TayTroye](https://github.com/TayTroye)), and Chenghao Wu ([@wuchenghao0215](https://github.com/wuchenghao0215)).
+RecBole3.0 is developed and maintained by members from [RUCAIBox](http://aibox.ruc.edu.cn/). The main developers are Enze Liu ([@BishopLiu](https://github.com/BishopLiu)), Yuxin Chen ([@Eren0722](https://github.com/Eren0722)), Zhuoxuan Li ([@ZhuoxuanLi-CS](https://github.com/ZhuoxuanLi-CS)), Dongze Wu ([@Joyful-bh](https://github.com/Joyful-bh)), Jiale Xu ([@JialeXu627](https://github.com/JialeXu627)), Xiaolei Wang ([@wxl1999](https://github.com/wxl1999)), Bowen Zheng ([@zhengbw0324](https://github.com/zhengbw0324)), Bingqian Li ([@Fotiligner](https://github.com/Fotiligner)), Kesha Ou ([@TayTroye](https://github.com/TayTroye)), and Chenghao Wu ([@wuchenghao0215](https://github.com/wuchenghao0215)).
 
-## 4) Experimental Results
+## 5) Experimental Results
 
-### Evaluation Settings:
-```
+### Datasets (Amazon 2023)
+
+| Split | Dataset | Config | #Users | #Items | #Inter. | Sparsity |
+| ----- | ------- | ------ | -----: | -----: | ------: | -------: |
+| LOO (5-core) | Instruments | `amazon2023_retrieval` | 57,439 | 24,587 | 511,836 | 99.964% |
+| LOO (5-core) | Scientific | `amazon2023_retrieval` | 50,985 | 25,848 | 412,947 | 99.969% |
+| TS (8:1:1) | Instruments | `r2ec_instruments` | 15,656 | 10,320 | 50,029 | 99.969% |
+| TS (8:1:1) | Games | `r2ec_games` | 29,230 | 10,144 | 92,732 | 99.969% |
+
+### Evaluation Settings
+
+```yaml
+runtime:
+  seed: 42
+dataset:
+  name: amazon2023_retrieval  # amazon2023_retrieval | r2ec_instruments | r2ec_games
 model:
   history_max_length: 20
+  num_beams: 20
 trainer:
   eval:
     protocol: full
     exclude_history: false
 ```
 
-**Musical_Instruments**:
+### 5-Core Leave-One-Out (LOO)
 
-| Models     | Recall@5 | Recall@10 | NDCG@5 | NDCG@10 |
-| ---------- | -------- | --------- | ------ | ------- |
-| LSRM       | 0.0326   | 0.0529    | 0.0190 | 0.0255  |
-| HSTU       | 0.0377   | 0.0614    | 0.0224 | 0.0300  |
-| HSTU-Large | 0.0410   | 0.0659    | 0.0253 | 0.0333  |
-| TIGER      | 0.0360   | 0.0562    | 0.0236 | 0.0301  |
-| LETTER     | 0.0354   | 0.0552    | 0.0230 | 0.0294  |
-| RPG        | 0.0369   | 0.0547    | 0.0244 | 0.0301  |
-| LC-Rec     | 0.0329   | 0.0518    | 0.0216 | 0.0276  |
-| E4SRec     | 0.0333   | 0.0529    | 0.0210 | 0.0273  | 
-| LARES      | 0.0388   | 0.0610    | 0.0246 | 0.0318  |
-| ReaRec     | 0.0345   | 0.0546    | 0.0219 | 0.0284  |
-| LlamaRec   | 0.0407   | 0.0611    | 0.0269 | 0.0335  |
+<table>
+  <thead>
+    <tr>
+      <th rowspan="2">Type</th>
+      <th rowspan="2">Model</th>
+      <th colspan="4">Instruments</th>
+      <th colspan="4">Scientific</th>
+    </tr>
+    <tr>
+      <th>R@5</th><th>R@10</th><th>N@5</th><th>N@10</th>
+      <th>R@5</th><th>R@10</th><th>N@5</th><th>N@10</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td rowspan="3">Scaling</td><td>LSRM</td><td>0.0326</td><td>0.0529</td><td>0.0190</td><td>0.0255</td><td>0.0240</td><td>0.0391</td><td>0.0142</td><td>0.0191</td></tr>
+    <tr><td>HSTU</td><td>0.0377</td><td>0.0614</td><td>0.0224</td><td>0.0300</td><td>0.0288</td><td>0.0466</td><td>0.0165</td><td>0.0222</td></tr>
+    <tr><td>HSTU-Large</td><td><b>0.0410</b></td><td><b>0.0659</b></td><td>0.0253</td><td>0.0333</td><td><b>0.0325</b></td><td><b>0.0509</b></td><td>0.0196</td><td>0.0256</td></tr>
+    <tr><td rowspan="5">GR</td><td>TIGER</td><td>0.0360</td><td>0.0562</td><td>0.0236</td><td>0.0301</td><td>0.0271</td><td>0.0435</td><td>0.0177</td><td>0.0229</td></tr>
+    <tr><td>LETTER</td><td>0.0354</td><td>0.0552</td><td>0.0230</td><td>0.0294</td><td>0.0261</td><td>0.0405</td><td>0.0170</td><td>0.0216</td></tr>
+    <tr><td>ETEGRec</td><td>0.0389</td><td>0.0608</td><td>0.0256</td><td>0.0326</td><td>0.0289</td><td>0.0457</td><td>0.0183</td><td>0.0237</td></tr>
+    <tr><td>RPG</td><td>0.0369</td><td>0.0547</td><td>0.0244</td><td>0.0301</td><td>0.0257</td><td>0.0384</td><td>0.0174</td><td>0.0215</td></tr>
+    <tr><td>CARE</td><td>0.0388</td><td>0.0592</td><td>0.0256</td><td>0.0322</td><td>0.0295</td><td>0.0456</td><td>0.0194</td><td>0.0245</td></tr>
+    <tr><td rowspan="3">LR</td><td>ReaRec</td><td>0.0345</td><td>0.0546</td><td>0.0219</td><td>0.0284</td><td>0.0237</td><td>0.0390</td><td>0.0153</td><td>0.0202</td></tr>
+    <tr><td>LARES</td><td>0.0388</td><td>0.0610</td><td>0.0246</td><td>0.0318</td><td>0.0296</td><td>0.0466</td><td>0.0182</td><td>0.0236</td></tr>
+    <tr><td>ManCAR</td><td>0.0359</td><td>0.0555</td><td>0.0228</td><td>0.0291</td><td>0.0252</td><td>0.0391</td><td>0.0160</td><td>0.0204</td></tr>
+    <tr><td rowspan="3">LLM</td><td>LC-Rec</td><td>0.0329</td><td>0.0518</td><td>0.0216</td><td>0.0276</td><td>0.0259</td><td>0.0401</td><td>0.0175</td><td>0.0220</td></tr>
+    <tr><td>E4SRec</td><td>0.0333</td><td>0.0529</td><td>0.0210</td><td>0.0273</td><td>0.0242</td><td>0.0372</td><td>0.0156</td><td>0.0197</td></tr>
+    <tr><td>LlamaRec</td><td>0.0407</td><td>0.0611</td><td><b>0.0269</b></td><td><b>0.0335</b></td><td>0.0324</td><td>0.0454</td><td><b>0.0225</b></td><td><b>0.0267</b></td></tr>
+  </tbody>
+</table>
 
-**Industrial_and_Scientific**:
-| Models     | Recall@5 | Recall@10 | NDCG@5 | NDCG@10 |
-| ---------- | -------  | --------- | ------ | ------- |
-| LSRM       | 0.0240   | 0.0391    | 0.0142 | 0.0191  |
-| HSTU       | 0.0288   | 0.0466    | 0.0165 | 0.0222  |
-| HSTU-Large | 0.0325   | 0.0509    | 0.0196 | 0.0256  |
-| TIGER      | 0.0271   | 0.0435    | 0.0177 | 0.0229  |
-| LETTER     | 0.0261   | 0.0405    | 0.0170 | 0.0216  |
-| RPG        | 0.0257   | 0.0384    | 0.0174 | 0.0215  |
-| LC-Rec     | 0.0259   | 0.0401    | 0.0175 | 0.0220  |
-| E4SRec     | 0.0242   | 0.0372    | 0.0156 | 0.0197  |
-| LARES      | 0.0296   | 0.0466    | 0.0182 | 0.0236  |
-| ReaRec     | 0.0237   | 0.0390    | 0.0153 | 0.0202  |
-| LlamaRec   | 0.0324   | 0.0454    | 0.0225 | 0.0267  |
+### 8:1:1 Temporal Split (TS)
+
+<table>
+  <thead>
+    <tr>
+      <th rowspan="2">Type</th>
+      <th rowspan="2">Model</th>
+      <th colspan="4">Instruments</th>
+      <th colspan="4">Games</th>
+    </tr>
+    <tr>
+      <th>R@5</th><th>R@10</th><th>N@5</th><th>N@10</th>
+      <th>R@5</th><th>R@10</th><th>N@5</th><th>N@10</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td rowspan="3">Scaling</td><td>LSRM</td><td>0.0108</td><td>0.0169</td><td>0.0077</td><td>0.0097</td><td>0.0261</td><td>0.0390</td><td>0.0171</td><td>0.0212</td></tr>
+    <tr><td>HSTU</td><td>0.0134</td><td>0.0175</td><td>0.0095</td><td>0.0108</td><td>0.0220</td><td>0.0342</td><td>0.0147</td><td>0.0186</td></tr>
+    <tr><td>HSTU-Large</td><td>0.0154</td><td>0.0253</td><td>0.0106</td><td>0.0138</td><td>0.0271</td><td>0.0397</td><td>0.0184</td><td>0.0225</td></tr>
+    <tr><td rowspan="3">GR</td><td>TIGER</td><td>0.0151</td><td>0.0279</td><td>0.0103</td><td>0.0143</td><td>0.0211</td><td>0.0335</td><td>0.0137</td><td>0.0178</td></tr>
+    <tr><td>LETTER</td><td>0.0157</td><td>0.0247</td><td>0.0099</td><td>0.0128</td><td>0.0191</td><td>0.0316</td><td>0.0128</td><td>0.0168</td></tr>
+    <tr><td>RPG</td><td>0.0122</td><td>0.0230</td><td>0.0085</td><td>0.0120</td><td>0.0217</td><td>0.0324</td><td>0.0142</td><td>0.0176</td></tr>
+    <tr><td rowspan="3">LR</td><td>ReaRec</td><td>0.0125</td><td>0.0192</td><td>0.0082</td><td>0.0103</td><td>0.0194</td><td>0.0301</td><td>0.0126</td><td>0.0160</td></tr>
+    <tr><td>LARES</td><td>0.0160</td><td>0.0253</td><td>0.0114</td><td>0.0143</td><td>0.0279</td><td>0.0395</td><td>0.0192</td><td>0.0229</td></tr>
+    <tr><td>ManCAR</td><td>0.0134</td><td>0.0221</td><td>0.0085</td><td>0.0114</td><td>0.0241</td><td>0.0329</td><td>0.0158</td><td>0.0186</td></tr>
+    <tr><td rowspan="6">LLM</td><td>E4SRec</td><td>0.0058</td><td>0.0096</td><td>0.0033</td><td>0.0045</td><td>0.0098</td><td>0.0143</td><td>0.0062</td><td>0.0077</td></tr>
+    <tr><td>BIGRec</td><td>0.0044</td><td>0.0093</td><td>0.0024</td><td>0.0040</td><td>0.0063</td><td>0.0102</td><td>0.0034</td><td>0.0047</td></tr>
+    <tr><td>LC-Rec</td><td>0.0163</td><td>0.0281</td><td>0.0103</td><td>0.0141</td><td>0.0232</td><td>0.0352</td><td>0.0153</td><td>0.0192</td></tr>
+    <tr><td>LlamaRec</td><td>0.0128</td><td>0.0192</td><td>0.0095</td><td>0.0115</td><td>0.0301</td><td>0.0417</td><td><b>0.0198</b></td><td>0.0235</td></tr>
+    <tr><td>MiniOneRec</td><td>0.0180</td><td>0.0285</td><td>0.0107</td><td>0.0140</td><td>0.0200</td><td>0.0335</td><td>0.0135</td><td>0.0179</td></tr>
+    <tr><td>R²ec</td><td><b>0.0198</b></td><td><b>0.0358</b></td><td><b>0.0127</b></td><td><b>0.0178</b></td><td><b>0.0312</b></td><td><b>0.0578</b></td><td><b>0.0198</b></td><td><b>0.0283</b></td></tr>
+  </tbody>
+</table>
 
 ## RecBole Family Projects
 The following table summarizes the open-source contributions of RecBole family projects on GitHub.
@@ -103,7 +176,7 @@ The following table summarizes the open-source contributions of RecBole family p
 
 
 ## Cite
-If you find RecBole useful for your research or development, please cite the following papers: [RecBole](https://arxiv.org/abs/2011.01731), [RecBole2.0](https://arxiv.org/pdf/2206.07351) and [RecBole3.0]().
+If you find RecBole useful for your research or development, please cite the following papers: [RecBole](https://arxiv.org/abs/2011.01731), [RecBole2.0](https://arxiv.org/abs/2206.07351), and RecBole3.0 (coming soon).
 
 ```bibtex
 @inproceedings{recbole,
