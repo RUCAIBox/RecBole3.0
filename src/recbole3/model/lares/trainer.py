@@ -227,9 +227,7 @@ class LARESTrainer(Trainer):
                 {
                     "epoch": epoch,
                     "loss": epoch_loss,
-                    "losses": losses,
                     "reward": epoch_reward,
-                    "rewards": rewards,
                     "num_batches": len(losses),
                     "elapsed_seconds": elapsed,
                     "lr": lr,

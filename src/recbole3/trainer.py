@@ -215,7 +215,6 @@ class Trainer:
                 {
                     "epoch": epoch,
                     "loss": epoch_loss,
-                    "losses": losses,
                     "num_batches": len(losses),
                     "elapsed_seconds": elapsed,
                     "lr": lr,

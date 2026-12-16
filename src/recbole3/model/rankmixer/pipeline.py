@@ -63,12 +63,13 @@ class RankMixerPipeline(Pipeline):
         with self._accelerate_runtime_device(runtime_cfg.device):
             run_result = trainer.run(model, prepared_data, output_dir=runtime_cfg.output_dir)
 
-        printable = {
-            "prepared_data": self.serialize_prepared_data(prepared_data),
-            "fit": run_result["fit"],
-            "test": run_result["test"],
-        }
-        print(OmegaConf.to_yaml(OmegaConf.create(printable), resolve=True))
+        if int(os.environ.get("RANK", "0")) == 0:
+            printable = {
+                "prepared_data": self.serialize_prepared_data(prepared_data),
+                "fit": self.serialize_fit_summary(run_result["fit"]),
+                "test": run_result["test"],
+            }
+            print(OmegaConf.to_yaml(OmegaConf.create(printable), resolve=True))
 
         return {
             "prepared_data": prepared_data,

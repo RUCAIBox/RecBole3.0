@@ -192,7 +192,7 @@ class CARETrainer(Trainer):
             epoch_loss = self._mean_or_none(epoch_losses)
             elapsed = time.perf_counter() - epoch_start
             lr = optimizer.param_groups[0].get("lr", None)
-            train_history.append({"epoch": epoch, "step": global_step, "loss": epoch_loss, "losses": epoch_losses, "num_batches": len(epoch_losses), "elapsed_seconds": elapsed, "lr": lr})
+            train_history.append({"epoch": epoch, "step": global_step, "loss": epoch_loss, "num_batches": len(epoch_losses), "elapsed_seconds": elapsed, "lr": lr})
             print(f"[care-train] epoch={epoch}/{int(self.config.max_epochs)} step={global_step} avg_loss={(f'{epoch_loss:.6f}' if epoch_loss is not None else 'n/a')}")
             if (logger := getattr(self, "_logger", None)) is not None:
                 logger.log_epoch(

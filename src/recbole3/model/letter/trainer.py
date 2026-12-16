@@ -187,7 +187,6 @@ class LETTERTrainer(RQVAETrainer):
                 {
                     "epoch": epoch,
                     "loss": avg_total_loss,
-                    "losses": total_losses,
                     "recon_loss": avg_recon_loss,
                     "quant_loss": avg_quant_loss,
                     "cf_loss": avg_cf_loss,

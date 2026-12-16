@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any, Iterator, TYPE_CHECKING
 
@@ -93,13 +94,14 @@ class Pipeline:
                 model, prepared_data, output_dir=runtime_cfg.output_dir
             )
 
-        # Print results
-        printable = {
-            "prepared_data": self.serialize_prepared_data(prepared_data),
-            "fit": run_result["fit"],
-            "test": run_result["test"],
-        }
-        print(OmegaConf.to_yaml(OmegaConf.create(printable), resolve=True))
+        # Print concise results on rank 0 (full histories remain in the returned dict)
+        if int(os.environ.get("RANK", "0")) == 0:
+            printable = {
+                "prepared_data": self.serialize_prepared_data(prepared_data),
+                "fit": self.serialize_fit_summary(run_result["fit"]),
+                "test": run_result["test"],
+            }
+            print(OmegaConf.to_yaml(OmegaConf.create(printable), resolve=True))
 
         return {
             "prepared_data": prepared_data,
@@ -171,6 +173,44 @@ class Pipeline:
             "num_valid_records": len(prepared_data.get_eval_dataset("valid")),
             "num_test_records": len(prepared_data.get_eval_dataset("test")),
         }
+
+    @staticmethod
+    def serialize_fit_summary(fit_result: Any) -> Any:
+        """Render fit result into a concise printable summary without per-epoch/per-batch histories."""
+        if not isinstance(fit_result, Mapping):
+            return fit_result
+
+        summary: dict[str, Any] = {}
+        train_history = fit_result.get("train_history")
+        if isinstance(train_history, Sequence) and not isinstance(train_history, (str, bytes)):
+            summary["num_epochs"] = len(train_history)
+            if train_history and isinstance(train_history[-1], Mapping) and "loss" in train_history[-1]:
+                summary["final_train_loss"] = train_history[-1]["loss"]
+
+        valid_history = fit_result.get("valid_history")
+        best_valid_metrics: Any = None
+        if isinstance(valid_history, Sequence) and not isinstance(valid_history, (str, bytes)) and valid_history:
+            best_epoch = fit_result.get("best_epoch")
+            selected: Mapping[str, Any] | None = None
+            if best_epoch is not None:
+                for entry in reversed(valid_history):
+                    if isinstance(entry, Mapping) and entry.get("epoch") == best_epoch:
+                        selected = entry
+                        break
+            if selected is None and isinstance(valid_history[-1], Mapping):
+                selected = valid_history[-1]
+            if selected is not None and "metrics" in selected:
+                best_valid_metrics = selected["metrics"]
+
+        for key, value in fit_result.items():
+            if key in ("train_history", "valid_history") or key.endswith("_history"):
+                continue
+            summary[key] = value
+
+        if best_valid_metrics is not None and "best_valid_metrics" not in summary:
+            summary["best_valid_metrics"] = best_valid_metrics
+
+        return summary
     
 
 __all__ = [

@@ -183,7 +183,6 @@ class RQVAETrainer(Trainer):
                 {
                     "epoch": epoch,
                     "loss": avg_total_loss,
-                    "losses": total_losses,
                     "recon_loss": avg_recon_loss,
                     "quant_loss": avg_quant_loss,
                     "unused_codes": avg_unused_codes,

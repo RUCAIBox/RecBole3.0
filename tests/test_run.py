@@ -58,7 +58,11 @@ def _stub_model_yaml(model_name: str, *, save_last: bool = False) -> str:
     return "\n".join(lines)
 
 
-def test_full_stub_flow_runs(tmp_path: Path, stub_tables: None) -> None:
+def test_full_stub_flow_runs(
+    tmp_path: Path,
+    stub_tables: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     config_dir = write_hydra_stub_configs(
         tmp_path,
         dataset_name="stub_dataset",
@@ -68,13 +72,47 @@ def test_full_stub_flow_runs(tmp_path: Path, stub_tables: None) -> None:
     )
 
     result = run_experiment(compose_config(config_dir=config_dir))
+    captured_out = capsys.readouterr().out
 
     assert len(result["prepared_data"].get_train_dataset()) == 4
     assert len(result["prepared_data"].get_eval_dataset("valid")) == 2
     assert len(result["prepared_data"].get_eval_dataset("test")) == 2
     assert result["fit"]["train_history"][0]["num_batches"] == 2
+    assert "losses" not in result["fit"]["train_history"][0]
     assert Path(result["fit"]["checkpoint_paths"]["last"]).exists()
     assert result["test"]["protocol"] == "sampled"
+    assert "num_epochs: 1" in captured_out
+    assert "train_history:" not in captured_out
+    assert "valid_history:" not in captured_out
+    assert "losses:" not in captured_out
+
+
+def test_pipeline_serialize_fit_summary_strips_histories_and_keeps_key_metrics() -> None:
+    fit_result = {
+        "train_history": [
+            {"epoch": 1, "loss": 2.5, "num_batches": 10},
+            {"epoch": 2, "loss": 1.25, "num_batches": 10},
+        ],
+        "valid_history": [
+            {"epoch": 1, "metrics": {"ndcg@10": 0.2}},
+            {"epoch": 2, "metrics": {"ndcg@10": 0.15}},
+        ],
+        "joint_train_history": [{"epoch": 1, "loss": 2.5}],
+        "best_epoch": 1,
+        "best_metric": {"name": "ndcg@10", "value": 0.2},
+        "stopped_early": False,
+        "custom_field": "kept",
+    }
+
+    summary = Pipeline.serialize_fit_summary(fit_result)
+    assert summary["num_epochs"] == 2
+    assert summary["final_train_loss"] == 1.25
+    assert summary["best_epoch"] == 1
+    assert summary["best_valid_metrics"] == {"ndcg@10": 0.2}
+    assert summary["custom_field"] == "kept"
+    assert "train_history" not in summary
+    assert "valid_history" not in summary
+    assert "joint_train_history" not in summary
 
 
 def test_run_wraps_task_dataset_with_model_data_class(tmp_path: Path, stub_tables: None) -> None:
