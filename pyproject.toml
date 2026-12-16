@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "recbole3"
 version = "0.1.0"
-description = "A developer-friendly recommendation research toolkit skeleton."
+description = "RecBole 3.0: Towards an LLM-Inspired Recommendation Library."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
