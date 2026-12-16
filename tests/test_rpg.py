@@ -195,6 +195,10 @@ def test_rpg_forward_backward_decoding_graph_and_trainer_smoke(tmp_path: Path) -
 
     # Forward + loss + backward.
     train_batch = model.build_train_collator(rpg_data)(rpg_data.get_train_dataset().frame)
+    assert model.gpt2 is not None
+    assert model.gpt2.config.pad_token_id == 0
+    assert model.gpt2.config.bos_token_id is None
+    assert model.gpt2.config.eos_token_id == model._eos_token
     outputs = model.forward(train_batch)
     loss = model.compute_loss(train_batch, outputs)
     assert torch.isfinite(loss)

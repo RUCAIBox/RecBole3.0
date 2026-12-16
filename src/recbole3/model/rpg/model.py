@@ -20,6 +20,7 @@ from recbole3.model.rpg.data import (
 from recbole3.model.rpg.tokenizer import (
     RPG_IGNORED_LABEL,
     RPG_ITEM_ID_OFFSET,
+    RPG_PADDING_ITEM_ID,
     RPGSemanticTokenizer,
 )
 
@@ -362,6 +363,8 @@ class RPGModel(BaseRetrievalModel):
             attn_pdrop=float(self.config.attn_pdrop),
             layer_norm_epsilon=float(self.config.layer_norm_epsilon),
             initializer_range=float(self.config.initializer_range),
+            pad_token_id=RPG_PADDING_ITEM_ID,
+            bos_token_id=None,
             eos_token_id=tokenizer.eos_token,
         )
         self.gpt2 = GPT2Model(gpt2config)

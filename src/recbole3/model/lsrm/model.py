@@ -7,7 +7,7 @@ from torch import nn
 
 from recbole3.model.base import BaseCollator, BaseRetrievalModel
 from recbole3.model.lsrm.config import LSRMConfig
-from recbole3.model.lsrm.data import ITEM_ID_OFFSET, LABEL_IGNORE, LSRMEvalCollator, LSRMTrainCollator
+from recbole3.model.lsrm.data import ITEM_ID_OFFSET, LABEL_IGNORE, LSRMEvalCollator, LSRMTrainCollator, PAD_TOKEN
 
 
 class LSRMModel(BaseRetrievalModel):
@@ -30,6 +30,7 @@ class LSRMModel(BaseRetrievalModel):
             )
         self._num_items = num_items
         vocab_size = num_items + 2  # 0=padding, 1~num_items=items, num_items+1=eos
+        eos_token_id = num_items + 1
         gpt2_config = GPT2Config(
             vocab_size=vocab_size,
             n_positions=self.config.history_max_length + 1,
@@ -43,6 +44,9 @@ class LSRMModel(BaseRetrievalModel):
             attn_pdrop=self.config.attn_pdrop,
             layer_norm_epsilon=self.config.layer_norm_epsilon,
             initializer_range=self.config.initializer_range,
+            pad_token_id=PAD_TOKEN,
+            bos_token_id=None,
+            eos_token_id=eos_token_id,
         )
         self.gpt2 = GPT2LMHeadModel(gpt2_config)
 

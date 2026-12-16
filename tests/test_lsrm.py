@@ -57,6 +57,9 @@ def test_lsrm_forward_loss_backward_and_predict_partial_exclude_mask_no_nan() ->
 
     model = LSRMModel(cfg)
     model.ensure_initialized(lsrm_data)
+    assert model.gpt2.config.pad_token_id == 0
+    assert model.gpt2.config.bos_token_id is None
+    assert model.gpt2.config.eos_token_id == lsrm_data.get_num_items() + 1
     model.ensure_initialized(lsrm_data)  # idempotent
     with pytest.raises(ValueError, match="num_items="):
         bad_data = type("_D", (), {"get_num_items": lambda self: 999})()
