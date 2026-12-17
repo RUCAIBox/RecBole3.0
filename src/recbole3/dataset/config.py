@@ -39,6 +39,14 @@ class DatasetConfig:
     """Convenience dataset config template with the framework's standard fields."""
 
     name: str = field(default="", metadata={"help": "Registered dataset name."})
+    start_date: str | None = field(
+        default=None,
+        metadata={"help": "Optional inclusive UTC start date/timestamp filter for interactions."},
+    )
+    end_date: str | None = field(
+        default=None,
+        metadata={"help": "Optional exclusive UTC end date/timestamp filter for interactions."},
+    )
     split: SplitConfig = field(default_factory=SplitConfig, metadata={"help": "Dataset split configuration."})
 
 

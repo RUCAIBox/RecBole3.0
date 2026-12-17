@@ -10,21 +10,34 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from recbole3.dataset.amazon2023.r2ec import HISTORY_ITEM_IDS, SPLITS
-from recbole3.dataset.base import BaseTaskDataset
+from recbole3.dataset.base import BaseTaskDataset, HISTORY_ITEM_IDS
 from recbole3.dataset.utils import ITEM_ID, USER_ID
 from recbole3.evaluation.metric import NDCGMetric, RecallMetric, RetrievalEvalData
 
 
+SPLITS = ("train", "valid", "test")
+_CATEGORY_ALIASES = {
+    "r2ec_instruments": "Musical_Instruments",
+    "r2ec_games": "Video_Games",
+    "Musical_Instruments": "Musical_Instruments",
+    "Video_Games": "Video_Games",
+}
+
+
+def _normalize_catalog_name(name: str | None) -> str | None:
+    if name is None:
+        return None
+    return _CATEGORY_ALIASES.get(name, name)
+
+
 # RRec indexes item_info by item_id - 1 and puts padding last.
 _PAD = {ITEM_ID: 0, "title": "pad_title", "description": [], "average_rating": 0.0, "rating_number": 0}
-_HISTORY_FIELDS = ("history_item_title", "history_timestamp", "history_rating")
 
 
 def restore_description_order(rows: list[dict], path: Path, dataset: str) -> None:
     """Recover list(set(text)) order using only indices into sorted unique strings."""
     spec = json.loads(path.read_text(encoding="utf-8"))
-    if spec.get("dataset") != dataset:
+    if _normalize_catalog_name(spec.get("dataset")) != _normalize_catalog_name(dataset):
         raise ValueError("Description order belongs to a different R²ec catalog.")
     multiple = (row for row in rows if len(row["description"]) > 1)
     for row, order in zip(multiple, spec["order"], strict=True):
@@ -37,36 +50,102 @@ def restore_description_order(rows: list[dict], path: Path, dataset: str) -> Non
         raise ValueError("Description order digest differs from the original catalog.")
 
 
-def native_payload(data: BaseTaskDataset, description_order: str | None = None) -> dict[str, list[dict]]:
+def _description_as_list(row: dict) -> list[str]:
+    raw = row.get("description_list")
+    if raw is not None:
+        return list(raw)
+    desc = row.get("description")
+    if isinstance(desc, (list, tuple, np.ndarray)):
+        return list(desc)
+    if isinstance(desc, str) and desc:
+        return [desc]
+    return []
+
+
+def native_payload(
+    data: BaseTaskDataset,
+    description_order: str | None = None,
+    *,
+    history_max_length: int = 20,
+    catalog_key: str | None = None,
+) -> dict[str, list[dict]]:
     """Restore native IDs and export just the fields consumed by RRec."""
-    catalog = data.get_item_table().sort_values("author_item_id")
-    items = catalog.set_index(ITEM_ID)["author_item_id"].to_dict()
+    raw_catalog = data.get_item_table()
+    if "author_item_id" in raw_catalog.columns:
+        catalog = raw_catalog.sort_values("author_item_id")
+        items = catalog.set_index(ITEM_ID)["author_item_id"].to_dict()
+    else:
+        catalog = raw_catalog.sort_values(ITEM_ID)
+        items = {int(item_id): int(item_id) + 1 for item_id in catalog[ITEM_ID].tolist()}
     if list(items.values()) != list(range(1, len(catalog) + 1)):
         raise ValueError("R²ec requires dense native item IDs starting at 1.")
-    users = data.get_user_table().set_index(USER_ID)["author_user_id"].to_dict()
-    rows = catalog[list(_PAD)].to_dict("records")
-    for row in rows:
-        row[ITEM_ID] = items[row[ITEM_ID]]
-        row["description"] = list(row["description"])
+
+    user_table = data.get_user_table()
+    if "author_user_id" in user_table.columns:
+        users = user_table.set_index(USER_ID)["author_user_id"].to_dict()
+    elif "raw_user_id" in user_table.columns:
+        users = user_table.set_index(USER_ID)["raw_user_id"].to_dict()
+    else:
+        users = {int(uid): uid for uid in user_table[USER_ID].tolist()}
+
+    rows: list[dict] = []
+    for raw_row in catalog.to_dict("records"):
+        rows.append(
+            {
+                ITEM_ID: items[raw_row[ITEM_ID]],
+                "title": raw_row["title"],
+                "description": _description_as_list(raw_row),
+                "average_rating": raw_row.get("average_rating", 0.0),
+                "rating_number": int(raw_row.get("rating_number", 0)),
+            }
+        )
     payload = {"item_info": [*rows, _PAD.copy()]}
     if description_order:
-        restore_description_order(payload["item_info"], Path(description_order).expanduser(), data.config.name)
+        key = catalog_key or getattr(data.config, "category", None) or data.config.name
+        restore_description_order(payload["item_info"], Path(description_order).expanduser(), key)
     for split in SPLITS:
         frame = (data.get_train_dataset() if split == "train" else data.get_eval_dataset(split)).frame
         requests = []
         for record in frame.to_dict("records"):
-            request = {key: record[key] for key in ("interaction_id", "item_title", "timestamp")}
-            request[USER_ID] = users[record[USER_ID]]
-            request[ITEM_ID] = items[record[ITEM_ID]]
-            history = [items[item] for item in record[HISTORY_ITEM_IDS]]
-            for key in _HISTORY_FIELDS:
-                request[key] = list(record[key])
-                if len(request[key]) != len(history):
-                    raise ValueError(f"R²ec {split} history fields differ in length.")
-            if request["item_title"] != rows[request[ITEM_ID] - 1]["title"]:
+            native_item_id = items[record[ITEM_ID]]
+            catalog_title = rows[native_item_id - 1]["title"]
+            item_title = record.get("item_title", catalog_title)
+            if item_title != catalog_title:
                 raise ValueError(f"R²ec {split} target title differs from its catalog entry.")
-            request["history_item_id"] = history
-            requests.append(request)
+
+            full_history = list(record[HISTORY_ITEM_IDS])
+            history_slice = full_history[-history_max_length:] if history_max_length else full_history
+            history = [items[item] for item in history_slice]
+
+            if "history_item_title" in record:
+                raw_titles = list(record["history_item_title"])
+                if len(raw_titles) != len(full_history):
+                    raise ValueError(f"R²ec {split} history fields differ in length.")
+                history_titles = raw_titles[-history_max_length:] if history_max_length else raw_titles
+            else:
+                history_titles = [rows[hid - 1]["title"] for hid in history]
+
+            history_timestamps = list(record["history_timestamp"])
+            history_ratings = list(record["history_rating"])
+            if len(history_timestamps) != len(full_history) or len(history_ratings) != len(full_history):
+                raise ValueError(f"R²ec {split} history fields differ in length.")
+            if history_max_length:
+                history_timestamps = history_timestamps[-history_max_length:]
+                history_ratings = history_ratings[-history_max_length:]
+
+            requests.append(
+                {
+                    "interaction_id": int(record["interaction_id"]),
+                    "item_title": item_title,
+                    "timestamp": record["timestamp"],
+                    USER_ID: users[record[USER_ID]],
+                    ITEM_ID: native_item_id,
+                    "history_item_id": history,
+                    "history_item_title": history_titles,
+                    "history_timestamp": history_timestamps,
+                    "history_rating": history_ratings,
+                }
+            )
         payload[split] = requests
     return payload
 

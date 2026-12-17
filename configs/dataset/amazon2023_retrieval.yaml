@@ -5,9 +5,16 @@ metadata_mode: sentence
 download_source: modelscope
 download_dir: data/raw
 processed_dir: data/processed
+start_date: null
+end_date: null
+clean_catalog: false
+source_path: null
 split:
   strategy: leave_one_out
   order: chronological
   per_user: true
+  train_ratio: 0.8
+  valid_ratio: 0.1
+  test_ratio: 0.1
   valid_holdout_num: 1
   test_holdout_num: 1

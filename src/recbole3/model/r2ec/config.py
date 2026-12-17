@@ -15,6 +15,7 @@ class R2ecConfig(ModelConfig):
     predictions: str | None = None
     trainer_state: str | None = None
     description_order: str | None = None
+    history_max_length: int = 20
     cpu_offload: bool = True
     learning_rate: float = 1e-5
     num_train_epochs: int = 3
@@ -29,5 +30,7 @@ class R2ecConfig(ModelConfig):
             raise ValueError("Set model.predictions to a full test ranking JSONL file.")
         if self.stage == "training" and not self.base_model:
             raise ValueError("Set model.base_model for R²ec training.")
+        if self.history_max_length <= 0:
+            raise ValueError("R²ec history_max_length must be positive.")
         if min(self.learning_rate, self.num_train_epochs, self.early_stopping_patience) <= 0:
             raise ValueError("R²ec learning rate, epochs and early stopping patience must be positive.")

@@ -1,0 +1,19 @@
+# @package _global_
+
+defaults:
+  - override /dataset: amazon2023_retrieval
+
+dataset:
+  category: Video_Games
+  kcore: 5core
+  metadata_mode: fields
+  start_date: "2021-01-01"
+  end_date: "2023-10-01"
+  clean_catalog: true
+  split:
+    strategy: ratio
+    order: chronological
+    per_user: false
+    train_ratio: 0.8
+    valid_ratio: 0.1
+    test_ratio: 0.1

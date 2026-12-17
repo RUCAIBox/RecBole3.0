@@ -27,6 +27,12 @@ if TYPE_CHECKING:
     from recbole3.evaluation.config import EvalConfig
 
 
+HISTORY_ITEM_IDS = "history_item_ids"
+HISTORY_TIMESTAMP = "history_timestamp"
+HISTORY_RATING = "history_rating"
+INTERACTION_ID = "interaction_id"
+AUTHOR_SPLIT = "author_split"
+
 DatasetTask = Literal["ranking", "retrieval"]
 
 PARSER_INTERACTIONS_SCHEMA = FrameSchema(
@@ -146,6 +152,8 @@ class BaseTaskDataset:
         self,
         ordered_interactions: pd.DataFrame,
     ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        if self._uses_global_temporal_request_split():
+            return self._build_global_temporal_request_split_frames(ordered_interactions)
         train_frame, valid_interactions, test_interactions = self._split_interactions(ordered_interactions)
         valid_frame = self._build_eval_frame(
             valid_interactions,
@@ -161,6 +169,114 @@ class BaseTaskDataset:
             split="test",
         )
         return train_frame, valid_frame, test_frame
+
+    def _uses_global_temporal_request_split(self) -> bool:
+        return (
+            self.config.split.strategy == "ratio"
+            and self.config.split.order == "chronological"
+            and not self.config.split.per_user
+        )
+
+    def _build_global_temporal_request_split_frames(
+        self,
+        ordered_interactions: pd.DataFrame,
+    ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        positives = self._positive_interactions(ordered_interactions)
+        if positives.empty:
+            empty_train = self._empty_like(positives)
+            empty_eval = empty_train.copy()
+            if SEEN_ITEM_IDS not in empty_eval.columns:
+                empty_eval[SEEN_ITEM_IDS] = pd.Series(dtype=object)
+            return (
+                empty_train,
+                self._maybe_attach_sampled_candidates(empty_eval.copy(), split="valid"),
+                self._maybe_attach_sampled_candidates(empty_eval.copy(), split="test"),
+            )
+
+        if HISTORY_ITEM_IDS in positives.columns:
+            requests = positives.reset_index(drop=True).copy()
+            if INTERACTION_ID not in requests.columns:
+                requests[INTERACTION_ID] = np.arange(len(requests), dtype=np.int64)
+        else:
+            requests = self._build_chronological_requests(positives)
+
+        if requests.empty:
+            empty_train = self._empty_like(requests)
+            empty_eval = empty_train.copy()
+            if SEEN_ITEM_IDS not in empty_eval.columns:
+                empty_eval[SEEN_ITEM_IDS] = pd.Series(dtype=object)
+            return (
+                empty_train,
+                self._maybe_attach_sampled_candidates(empty_eval.copy(), split="valid"),
+                self._maybe_attach_sampled_candidates(empty_eval.copy(), split="test"),
+            )
+
+        if AUTHOR_SPLIT in requests.columns and requests[AUTHOR_SPLIT].notna().all():
+            train_frame = requests.loc[requests[AUTHOR_SPLIT] == "train"].reset_index(drop=True).copy()
+            valid_frame = requests.loc[requests[AUTHOR_SPLIT] == "valid"].reset_index(drop=True).copy()
+            test_frame = requests.loc[requests[AUTHOR_SPLIT] == "test"].reset_index(drop=True).copy()
+        else:
+            train_end, valid_end = self._cumulative_ratio_boundaries(
+                len(requests),
+                train_ratio=self.config.split.train_ratio,
+                valid_ratio=self.config.split.valid_ratio,
+                test_ratio=self.config.split.test_ratio,
+            )
+            train_frame, valid_frame, test_frame = (
+                frame.reset_index(drop=True)
+                for frame in self._slice_interaction_group(requests, train_end=train_end, valid_end=valid_end)
+            )
+
+        for frame in (valid_frame, test_frame):
+            frame[SEEN_ITEM_IDS] = [tuple(dict.fromkeys(ids)) for ids in frame[HISTORY_ITEM_IDS]]
+        return (
+            train_frame,
+            self._maybe_attach_sampled_candidates(valid_frame, split="valid"),
+            self._maybe_attach_sampled_candidates(test_frame, split="test"),
+        )
+
+    def _build_chronological_requests(self, positives: pd.DataFrame) -> pd.DataFrame:
+        has_timestamp = self._has_complete_timestamps(positives)
+        has_rating = "rating" in positives.columns
+        base_columns = list(positives.columns)
+        request_rows: list[dict[str, Any]] = []
+
+        # Group with sort=True so user_id 0..U-1 preserves the parser's user encounter order.
+        for _, user_group in positives.groupby(USER_ID, sort=True):
+            if has_timestamp:
+                user_group = user_group.sort_values(TIMESTAMP, kind="mergesort")
+            history_items: list[int] = []
+            history_timestamps: list[Any] = []
+            history_ratings: list[Any] = []
+            for row in user_group.to_dict("records"):
+                if history_items:
+                    request = dict(row)
+                    request[HISTORY_ITEM_IDS] = tuple(history_items)
+                    if has_timestamp:
+                        request[HISTORY_TIMESTAMP] = tuple(history_timestamps)
+                    if has_rating:
+                        request[HISTORY_RATING] = tuple(history_ratings)
+                    request_rows.append(request)
+                history_items.append(int(row[ITEM_ID]))
+                if has_timestamp:
+                    history_timestamps.append(row[TIMESTAMP])
+                if has_rating:
+                    history_ratings.append(row["rating"])
+
+        extra_columns = [HISTORY_ITEM_IDS]
+        if has_timestamp:
+            extra_columns.append(HISTORY_TIMESTAMP)
+        if has_rating:
+            extra_columns.append(HISTORY_RATING)
+        extra_columns.append(INTERACTION_ID)
+        if not request_rows:
+            return pd.DataFrame(columns=base_columns + [c for c in extra_columns if c not in base_columns])
+
+        requests = pd.DataFrame(request_rows)
+        if has_timestamp:
+            requests = requests.sort_values(TIMESTAMP, kind="mergesort").reset_index(drop=True)
+        requests[INTERACTION_ID] = np.arange(len(requests), dtype=np.int64)
+        return requests
 
     def _build_eval_frame(
         self,
@@ -382,8 +498,35 @@ class BaseTaskDataset:
             optional_columns=(TIMESTAMP, LABEL),
             name="ParsedData.interactions",
         )
+        if AUTHOR_SPLIT not in raw_interactions.columns:
+            raw_interactions = self._filter_interactions_by_time_window(raw_interactions)
         self._load_entity_tables(parsed, raw_interactions=raw_interactions)
         self._load_interactions(raw_interactions)
+
+    def _filter_interactions_by_time_window(self, interactions: pd.DataFrame) -> pd.DataFrame:
+        start_date = getattr(self.config, "start_date", None)
+        end_date = getattr(self.config, "end_date", None)
+        if start_date is None and end_date is None:
+            return interactions
+        if interactions.empty:
+            return interactions
+        if TIMESTAMP not in interactions.columns:
+            raise ValueError("Time window filtering (start_date/end_date) requires a timestamp column.")
+        numeric_ts = pd.to_numeric(interactions[TIMESTAMP], errors="coerce")
+        if numeric_ts.isna().any():
+            raise ValueError("Time window filtering (start_date/end_date) requires complete numeric timestamps.")
+        unit = "ms" if float(numeric_ts.abs().median()) >= 1e11 else "s"
+        dates = pd.to_datetime(numeric_ts, unit=unit, utc=True)
+        mask = pd.Series(True, index=interactions.index)
+        if start_date is not None:
+            start_ts = pd.Timestamp(start_date)
+            start_ts = start_ts.tz_localize("UTC") if start_ts.tzinfo is None else start_ts.tz_convert("UTC")
+            mask &= dates >= start_ts
+        if end_date is not None:
+            end_ts = pd.Timestamp(end_date)
+            end_ts = end_ts.tz_localize("UTC") if end_ts.tzinfo is None else end_ts.tz_convert("UTC")
+            mask &= dates < end_ts
+        return interactions.loc[mask].reset_index(drop=True)
 
     def _load_entity_tables(self, parsed: ParsedData, *, raw_interactions: pd.DataFrame) -> None:
         raw_user_table = self._normalize_entity_table(
@@ -415,6 +558,14 @@ class BaseTaskDataset:
 
     def _load_interactions(self, raw_interactions: pd.DataFrame) -> None:
         interactions = raw_interactions.copy()
+        if HISTORY_ITEM_IDS in interactions.columns:
+            try:
+                interactions[HISTORY_ITEM_IDS] = [
+                    tuple(self._item_id_map[item] for item in history)
+                    for history in interactions[HISTORY_ITEM_IDS]
+                ]
+            except KeyError as exc:
+                raise ValueError(f"History item id could not be mapped: {exc.args[0]!r}.") from exc
         interactions[USER_ID] = interactions[USER_ID].map(self._user_id_map)
         interactions[ITEM_ID] = interactions[ITEM_ID].map(self._item_id_map)
         if interactions[[USER_ID, ITEM_ID]].isna().any().any():
@@ -562,6 +713,26 @@ class BaseTaskDataset:
         train_count = int(split_counts[0])
         valid_count = int(split_counts[1])
         return train_count, train_count + valid_count
+
+    @staticmethod
+    def _cumulative_ratio_boundaries(
+        size: int,
+        *,
+        train_ratio: float,
+        valid_ratio: float,
+        test_ratio: float,
+    ) -> tuple[int, int]:
+        ratios = np.asarray([train_ratio, valid_ratio, test_ratio], dtype=np.float64)
+        if np.any(ratios < 0):
+            raise ValueError("Split ratios must be non-negative.")
+        ratio_sum = float(np.sum(ratios))
+        if ratio_sum <= 0:
+            raise ValueError("At least one split ratio must be positive.")
+        train_end = int(size * (float(train_ratio) / ratio_sum) + 1e-12)
+        valid_end = int(size * (float(train_ratio + valid_ratio) / ratio_sum) + 1e-12)
+        train_end = max(0, min(size, train_end))
+        valid_end = max(train_end, min(size, valid_end))
+        return train_end, valid_end
 
     def _leave_one_out_boundaries(
         self,

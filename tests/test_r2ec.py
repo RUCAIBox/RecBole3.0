@@ -58,16 +58,15 @@ def cohort(monkeypatch):
          "history_timestamp": [0, 1, 2]}
         for i, split in enumerate(("train", "valid", "test"), 3)
     ])
-    for name in ("r2ec_instruments", "r2ec_games"):
-        parser = get_dataset_spec(name).dataset_cls.parser_cls
-        monkeypatch.setattr(parser, "parse", lambda self: ParsedData(rows, users, items))
+    parser = get_dataset_spec("amazon2023_retrieval").dataset_cls.parser_cls
+    monkeypatch.setattr(parser, "parse", lambda self: ParsedData(rows, users, items))
     return rows
 
 
-@pytest.mark.parametrize("name", ["r2ec_instruments", "r2ec_games"])
-def test_author_export(cohort, tmp_path, name):
+@pytest.mark.parametrize("preset", ["amazon2023_ts_instruments", "amazon2023_ts_games"])
+def test_author_export(cohort, tmp_path, preset):
     datasets = pytest.importorskip("datasets")
-    result = main(["model=r2ec", f"dataset={name}", f"runtime.output_dir={tmp_path.as_posix()}"])
+    result = main(["model=r2ec", f"+experiment={preset}", f"runtime.output_dir={tmp_path.as_posix()}"])
     native = datasets.load_from_disk(result["native_dataset"])
     assert native["item_info"]["item_id"] == [*range(1, 25), 0]
     row = native["test"][0]
@@ -77,7 +76,7 @@ def test_author_export(cohort, tmp_path, name):
 
 def test_replay_checks_each_request(cohort, tmp_path):
     path = tmp_path / "predictions.jsonl"
-    args = ["model=r2ec", "dataset=r2ec_games", "model.stage=evaluation",
+    args = ["model=r2ec", "+experiment=amazon2023_ts_games", "model.stage=evaluation",
             f"model.predictions={path.as_posix()}", f"runtime.output_dir={tmp_path.as_posix()}"]
     row = {"interaction_id": 5, "target_item_id": 5, "rank": 3, "top20_item_ids": list(range(3, 23))}
     path.write_text(json.dumps(row), encoding="utf-8")
@@ -174,13 +173,14 @@ def test_report_rejects_nonwinning_checkpoint_and_wrong_dataset(tmp_path):
     state = dict(global_step=286, eval_steps=143, best_model_checkpoint="checkpoint-143",
                  best_metric=1.0, log_history=records)
     path.write_text(json.dumps(state), encoding="utf-8")
+    assert pipeline.report(path, "Musical_Instruments")["selected_step"] == 143
     assert pipeline.report(path, "r2ec_instruments")["selected_step"] == 143
     with pytest.raises(ValueError, match="cadence"):
-        pipeline.report(path, "r2ec_games")
+        pipeline.report(path, "Video_Games")
     state.update(best_model_checkpoint="checkpoint-286", best_metric=0.0)
     path.write_text(json.dumps(state), encoding="utf-8")
     with pytest.raises(RuntimeError, match="winner"):
-        pipeline.report(path, "r2ec_instruments")
+        pipeline.report(path, "Musical_Instruments")
 
 
 def test_resume_uses_the_previous_winning_ranking(tmp_path):
@@ -234,10 +234,10 @@ def test_incomplete_resume_rejected(tmp_path):
 
 
 def test_description_order_replays_seeded_deduplication():
-    name = "r2ec_instruments" if sys.hash_info.algorithm == "siphash24" else "r2ec_games"
+    category = "Musical_Instruments" if sys.hash_info.algorithm == "siphash24" else "Video_Games"
     rows = [{"description": ["α", "echo", "α", "日本語"]}, {"description": []}]
-    pipeline._order_descriptions(rows, name)
-    expected = ["日本語", "echo", "α"] if name == "r2ec_instruments" else ["日本語", "α", "echo"]
+    pipeline._order_descriptions(rows, category)
+    expected = ["日本語", "echo", "α"] if category == "Musical_Instruments" else ["日本語", "α", "echo"]
     assert rows == [{"description": expected}, {"description": []}]
 
 
@@ -245,16 +245,20 @@ def test_archived_description_order(tmp_path):
     path = tmp_path / "order.json"
     parts = [["c", "a", "b"], []]
     digest = hashlib.sha256(json.dumps(parts).encode()).hexdigest()
-    spec = {"dataset": "r2ec_games", "sha256": digest, "order": [[2, 0, 1]]}
+    spec = {"dataset": "Video_Games", "sha256": digest, "order": [[2, 0, 1]]}
     path.write_text(json.dumps(spec))
     rows = [{"description": ["b", "c", "a"]}, {"description": []}]
-    restore_description_order(rows, path, "r2ec_games")
+    restore_description_order(rows, path, "Video_Games")
     assert [row["description"] for row in rows] == parts
+    # Legacy alias still accepted for archived specs.
+    rows_legacy = [{"description": ["b", "c", "a"]}, {"description": []}]
+    restore_description_order(rows_legacy, path, "r2ec_games")
+    assert [row["description"] for row in rows_legacy] == parts
     with pytest.raises(ValueError, match="different"):
-        restore_description_order(rows, path, "r2ec_instruments")
+        restore_description_order(rows, path, "Musical_Instruments")
     rows[0]["description"][0] = "d"
     with pytest.raises(ValueError, match="digest"):
-        restore_description_order(rows, path, "r2ec_games")
+        restore_description_order(rows, path, "Video_Games")
 
 
 class GemmaStub:

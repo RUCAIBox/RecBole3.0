@@ -277,8 +277,13 @@ class BIGRecModelDataset(BaseSequentialModelDataset):
         if dropped_item_count == 0:
             return
 
-        # Dropping an item would invalidate the fixed R²ec histories and catalog IDs.
-        if self.config.name in {"r2ec_instruments", "r2ec_games"}:
+        # Dropping an item would invalidate precomputed split histories and catalog IDs.
+        train_frame = self.get_train_dataset().frame
+        has_precomputed_histories = (
+            HISTORY_ITEM_IDS in train_frame.columns
+            or bool(getattr(self.config, "clean_catalog", False))
+        )
+        if has_precomputed_histories:
             for idx, row in item_table.loc[~keep_mask].iterrows():
                 details = json.loads(row.get("details") or "{}")
                 parts = (details.get("Brand") or row.get("store"), details.get("Item model number"))

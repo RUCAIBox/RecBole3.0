@@ -357,3 +357,86 @@ def test_sampled_candidates_preserve_invariants_determinism_and_zero_item_id() -
         .tolist()
     )
     assert saw_zero
+
+
+def test_retrieval_global_chronological_ratio_builds_requests_and_respects_custom_ratios() -> None:
+    # 2 users, 6 interactions each -> 5 next-item requests per user -> 10 global requests total.
+    rows = []
+    for step in range(6):
+        rows.append({USER_ID: "u0", ITEM_ID: f"i{step}", TIMESTAMP: 100 + step * 10, LABEL: None, "rating": 5.0})
+        rows.append({USER_ID: "u1", ITEM_ID: f"j{step}", TIMESTAMP: 105 + step * 10, LABEL: None, "rating": 4.0})
+    prepared = _make_custom_dataset(
+        ParsedData(interactions=pd.DataFrame(rows)),
+        SplitConfig(
+            strategy="ratio",
+            order="chronological",
+            per_user=False,
+            train_ratio=0.7,
+            valid_ratio=0.1,
+            test_ratio=0.2,
+        ),
+    ).prepare(eval_config=full_eval_config())
+
+    train = prepared.get_train_dataset().frame
+    valid = prepared.get_eval_dataset("valid").frame
+    test = prepared.get_eval_dataset("test").frame
+    assert (len(train), len(valid), len(test)) == (7, 1, 2)
+    # First interaction per user is strictly initial history, never a target request.
+    assert all(len(history) >= 1 for history in train["history_item_ids"])
+    assert train["timestamp"].is_monotonic_increasing
+    assert valid["interaction_id"].tolist() == [7]
+    assert test["interaction_id"].tolist() == [8, 9]
+    assert test.loc[0, SEEN_ITEM_IDS] == tuple(dict.fromkeys(test.loc[0, "history_item_ids"]))
+    assert len(test.loc[0, "history_timestamp"]) == len(test.loc[0, "history_item_ids"])
+    assert len(test.loc[0, "history_rating"]) == len(test.loc[0, "history_item_ids"])
+
+
+def test_dataset_time_window_filters_seconds_and_milliseconds() -> None:
+    @dataclass(slots=True)
+    class WindowConfig(DatasetConfig):
+        name: str = field(default="window_dataset")
+
+    class WindowParser(BaseDatasetParser):
+        def __init__(self, config: WindowConfig, frame: pd.DataFrame):
+            super().__init__(config)
+            self._frame = frame
+
+        def parse(self) -> ParsedData:
+            return ParsedData(interactions=self._frame)
+
+    for scale in (1, 1000):
+        t0 = int(pd.Timestamp("2022-03-31", tz="UTC").timestamp() * scale)
+        t1 = int(pd.Timestamp("2022-04-01", tz="UTC").timestamp() * scale)
+        t2 = int(pd.Timestamp("2023-09-30", tz="UTC").timestamp() * scale)
+        t3 = int(pd.Timestamp("2023-10-01", tz="UTC").timestamp() * scale)
+        frame = pd.DataFrame(
+            [
+                {USER_ID: "u0", ITEM_ID: "a", TIMESTAMP: t0, LABEL: None},
+                {USER_ID: "u0", ITEM_ID: "b", TIMESTAMP: t1, LABEL: None},
+                {USER_ID: "u0", ITEM_ID: "c", TIMESTAMP: t2, LABEL: None},
+                {USER_ID: "u0", ITEM_ID: "d", TIMESTAMP: t3, LABEL: None},
+            ]
+        )
+
+        class WindowDataset(BaseTaskDataset):
+            config_cls = WindowConfig
+            parser_cls = WindowParser
+
+            def __init__(self, config: WindowConfig):
+                self.config = config
+                self._parser = WindowParser(config, frame)
+                self._eval_config = None
+                self._is_prepared = False
+                self._interactions = pd.DataFrame()
+                self._user_table = pd.DataFrame()
+                self._item_table = pd.DataFrame()
+                self._num_users = 0
+                self._num_items = 0
+
+        cfg = WindowConfig(
+            start_date="2022-04-01",
+            end_date="2023-10-01",
+            split=SplitConfig(strategy="ratio", order="chronological", per_user=False),
+        )
+        ds = WindowDataset(cfg).prepare(eval_config=full_eval_config())
+        assert ds.get_interactions()[TIMESTAMP].tolist() == [t1, t2]

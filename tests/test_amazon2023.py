@@ -328,3 +328,107 @@ def test_prepare_and_run_experiment_support_amazon2023(
     assert (result["prepared_data"].get_num_users(), result["prepared_data"].get_num_items()) == (2, 5)
     assert len(result["prepared_data"].get_train_dataset()) == 2
     assert result["test"]["protocol"] == "sampled"
+
+
+def test_amazon2023_clean_catalog_time_window_and_stale_meta_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    t_before = int(pd.Timestamp("2022-03-01", tz="UTC").timestamp() * 1000)
+    t_in1 = int(pd.Timestamp("2022-05-01", tz="UTC").timestamp() * 1000)
+    t_in2 = int(pd.Timestamp("2022-06-01", tz="UTC").timestamp() * 1000)
+    t_in3 = int(pd.Timestamp("2022-07-01", tz="UTC").timestamp() * 1000)
+    t_after = int(pd.Timestamp("2023-10-01", tz="UTC").timestamp() * 1000)
+
+    reviews = pd.DataFrame(
+        [
+            {"user_id": "u1", "parent_asin": "A", "rating": "5.0", "timestamp": str(t_before)},
+            {"user_id": "u1", "parent_asin": "A", "rating": "5.0", "timestamp": str(t_in1)},
+            {"user_id": "u1", "parent_asin": "BAD_PRICE", "rating": "4.0", "timestamp": str(t_in2)},
+            {"user_id": "u1", "parent_asin": "B", "rating": "4.0", "timestamp": str(t_in2)},
+            {"user_id": "u1", "parent_asin": "A", "rating": "3.0", "timestamp": str(t_in3)},
+            {"user_id": "u1", "parent_asin": "A", "rating": "5.0", "timestamp": str(t_after)},
+        ]
+    )
+    metadata = pd.DataFrame(
+        [
+            {
+                "parent_asin": "B",
+                "title": "Bravo",
+                "features": [],
+                "categories": ["Books"],
+                "description": ["D1", "D1", "D2"],
+                "price": "19.99",
+                "average_rating": 4.5,
+                "rating_number": 10,
+                "store": "Store B",
+                "details": '{"Brand": "B"}',
+            },
+            {
+                "parent_asin": "BAD_PRICE",
+                "title": "No Price",
+                "features": [],
+                "categories": ["Books"],
+                "description": [],
+                "price": "None",
+                "average_rating": 4.0,
+                "rating_number": 1,
+                "store": "",
+                "details": "{}",
+            },
+            {
+                "parent_asin": "A",
+                "title": "Alpha",
+                "features": [],
+                "categories": ["Books"],
+                "description": ["Desc A"],
+                "price": "9.99",
+                "average_rating": 4.8,
+                "rating_number": 20,
+                "store": "Store A",
+                "details": "{}",
+            },
+        ]
+    )
+
+    calls: list[str] = []
+
+    def fake_ms(dataset_id: str, subset_name: str, *, split: str, trust_remote_code: bool) -> Any:
+        calls.append(subset_name)
+        return metadata if subset_name.startswith("raw_meta_") else reviews
+
+    monkeypatch.setattr(amazon2023_module, "load_modelscope_dataset", fake_ms)
+
+    # Seed an old 5-column raw meta.jsonl cache (missing 'price') to verify auto-refresh.
+    raw_dir = tmp_path / "raw" / "amazon2023" / "modelscope" / "Books" / "5core"
+    raw_dir.mkdir(parents=True)
+    reviews.to_json(raw_dir / "reviews.jsonl", orient="records", lines=True)
+    metadata[["parent_asin", "title", "features", "categories", "description"]].to_json(
+        raw_dir / "meta.jsonl", orient="records", lines=True
+    )
+
+    cfg = Amazon2023RetrievalConfig(
+        download_dir=str(tmp_path / "raw"),
+        processed_dir=str(tmp_path / "processed"),
+        category="Books",
+        kcore="5core",
+        metadata_mode="fields",
+        download_source="modelscope",
+        start_date="2022-04-01",
+        end_date="2023-10-01",
+        clean_catalog=True,
+        split=SplitConfig(strategy="ratio", order="chronological", per_user=False),
+    )
+    prepared = Amazon2023RetrievalDataset(cfg).prepare(eval_config=full_eval_config())
+
+    # Only raw_meta_Books should have been refreshed because reviews.jsonl was already cached.
+    assert calls == ["raw_meta_Books"]
+    # Catalog keeps B then A in raw metadata order; BAD_PRICE dropped.
+    item_table = prepared.get_item_table()
+    assert item_table["parent_asin"].tolist() == ["B", "A"]
+    assert item_table["description_list"].tolist() == [["D1", "D2"], ["Desc A"]]
+    assert item_table["description"].tolist() == ["D1 D2", "Desc A"]
+    # 3 valid interactions in window (A, B, A) -> 2 next-item requests -> 8:1:1 gives (1, 0, 1).
+    assert len(prepared.get_train_dataset()) == 1
+    assert len(prepared.get_eval_dataset("test")) == 1
+    assert prepared.get_eval_dataset("test").frame.loc[0, SEEN_ITEM_IDS] == (1, 0)

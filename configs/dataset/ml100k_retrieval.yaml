@@ -2,9 +2,14 @@ name: ml100k_retrieval
 mapping_source: data/ml-100k/dataset.pkl
 processed_dir: data/processed
 refresh_cache: false
+start_date: null
+end_date: null
 split:
   strategy: leave_one_out
   order: chronological
   per_user: true
+  train_ratio: 0.8
+  valid_ratio: 0.1
+  test_ratio: 0.1
   valid_holdout_num: 1
   test_holdout_num: 1

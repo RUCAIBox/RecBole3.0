@@ -1,40 +1,52 @@
 from __future__ import annotations
 
 import gzip
-import hashlib
 import json
-from dataclasses import replace
 
 import pandas as pd
 import pytest
 
 from recbole3.config import instantiate_dataclass
 from recbole3.dataset import get_dataset_spec
-from recbole3.dataset.amazon2023 import r2ec
 from recbole3.evaluation import EvalConfig
 from recbole3.model.bigrec.config import BIGRecConfig
 from recbole3.model.bigrec.data import BIGRecModelDataset
+from recbole3.model.hstu.config import HSTUConfig
+from recbole3.model.hstu.data import HSTUModelDataset
 from recbole3.model.minionerec.config import MiniOneRecConfig
 from recbole3.model.minionerec.data import MiniOneRecSIDCodec, build_sequence_sft_examples
 from recbole3.model.minionerec.trainer import MiniOneRecGenerationCollator
+from recbole3.model.r2ec.data import native_payload
 from recbole3.run import compose_config
 
 
-@pytest.mark.parametrize("name", ["r2ec_instruments", "r2ec_games"])
-def test_registry_defaults_select_the_requested_catalog(name):
-    spec = get_dataset_spec(name)
-    config = spec.config_cls()
-    assert config.name == name
-    assert spec.dataset_cls.parser_cls(config).data_dir.name == name
+_PRESETS = [
+    ("amazon2023_ts_instruments", "Musical_Instruments", "2022-04-01"),
+    ("amazon2023_ts_games", "Video_Games", "2021-01-01"),
+]
 
 
-@pytest.fixture(params=["r2ec_instruments", "r2ec_games"])
-def cohort(request, tmp_path, monkeypatch):
-    name = request.param
-    domain = r2ec.DOMAINS[name]
-    start = int(pd.Timestamp(domain.start, tz="UTC").timestamp() * 1000)
-    ratings = tmp_path / f"{domain.category}.csv.gz"
-    metadata = tmp_path / f"meta_{domain.category}.jsonl.gz"
+@pytest.mark.parametrize(("preset", "category", "start_date"), _PRESETS)
+def test_temporal_presets_compose_amazon2023_retrieval(preset, category, start_date):
+    cfg = compose_config([f"+experiment={preset}", "model=bigrec"])
+    assert cfg.dataset.name == "amazon2023_retrieval"
+    assert cfg.dataset.category == category
+    assert cfg.dataset.kcore == "5core"
+    assert cfg.dataset.metadata_mode == "fields"
+    assert cfg.dataset.start_date == start_date
+    assert cfg.dataset.end_date == "2023-10-01"
+    assert cfg.dataset.clean_catalog is True
+    assert cfg.dataset.split.strategy == "ratio"
+    assert cfg.dataset.split.order == "chronological"
+    assert cfg.dataset.split.per_user is False
+
+
+@pytest.fixture(params=_PRESETS, ids=[item[0] for item in _PRESETS])
+def cohort(request, tmp_path):
+    preset, category, start_date = request.param
+    start = int(pd.Timestamp(start_date, tz="UTC").timestamp() * 1000)
+    ratings = tmp_path / f"{category}.csv.gz"
+    metadata = tmp_path / f"meta_{category}.jsonl.gz"
     rows = [("u", str(i % 3), start + i, 4) for i in range(11)]
     rows.extend([("u", "0", start - 1, 4), ("u", "0", 1696118400000, 4)])
     pd.DataFrame(rows[::-1], columns=["user_id", "parent_asin", "timestamp", "rating"]).assign(
@@ -42,20 +54,24 @@ def cohort(request, tmp_path, monkeypatch):
     ).to_csv(ratings, index=False)
     with gzip.open(metadata, "wt", encoding="utf-8") as file:
         for i in (2, 0, 1):
-            item = {"parent_asin": f"A{i}", "price": "3", "title": f"Title {i}" if i else "",
-                    "average_rating": 4.0, "rating_number": 2, "details": {"Brand": "Demo", "Item model number": "X"}}
+            item = {
+                "parent_asin": f"A{i}",
+                "price": "3",
+                "title": f"Title {i}" if i else "",
+                "average_rating": 4.0,
+                "rating_number": 2,
+                "details": {"Brand": "Demo", "Item model number": "X"},
+                "description": [f"Desc {i}"],
+            }
             file.write(json.dumps(item) + "\n")
-    monkeypatch.setitem(r2ec.DOMAINS, name, replace(
-        domain, num_items=3, sizes=(8, 1, 1),
-        ratings_hash=hashlib.sha256(ratings.read_bytes()).hexdigest(),
-        metadata_hash=hashlib.sha256(metadata.read_bytes()).hexdigest(),
-    ))
-    cfg = compose_config([f"dataset={name}", "model=bigrec", f"dataset.source_path={tmp_path.as_posix()}"])
-    spec = get_dataset_spec(name)
-    return spec.dataset_cls(instantiate_dataclass(spec.config_cls, cfg.dataset)).prepare(eval_config=EvalConfig(protocol="full"))
+    cfg = compose_config([f"+experiment={preset}", "model=bigrec", f"dataset.source_path={tmp_path.as_posix()}"])
+    spec = get_dataset_spec(cfg.dataset.name)
+    return spec.dataset_cls(instantiate_dataclass(spec.config_cls, cfg.dataset)).prepare(
+        eval_config=EvalConfig(protocol="full")
+    )
 
 
-def test_fixed_splits_and_bigrec_catalog(cohort):
+def test_temporal_splits_and_bigrec_hstu_r2ec_compatibility(cohort):
     train = cohort.get_train_dataset().frame
     assert train["interaction_id"].tolist() == list(range(8))
     assert train.loc[0, "history_item_ids"] == (1,)
@@ -65,11 +81,23 @@ def test_fixed_splits_and_bigrec_catalog(cohort):
     assert test.loc[0, "interaction_id"] == 9
     assert test.loc[0, "seen_item_ids"] == (1, 2, 0)
 
+    # BIGRec resolves missing titles in-place without invalidating precomputed histories.
     model_data = BIGRecModelDataset.from_task_dataset(cohort, model_config=BIGRecConfig(history_max_length=2))
     assert model_data.get_item_table().title.tolist() == ["Title 2", "Demo X", "Title 1"]
     assert cohort.get_item_table().title.iloc[1] == ""
     assert model_data.get_eval_dataset("test").frame.loc[0, "history_item_ids"] == (0, 1)
     assert model_data.get_train_dataset().frame.loc[0, "history_item_ids"] == (1,)
+
+    # HSTU preserves precomputed item + timestamp histories and respects model.history_max_length.
+    hstu_data = HSTUModelDataset.from_task_dataset(cohort, model_config=HSTUConfig(history_max_length=2))
+    assert hstu_data.get_eval_dataset("test").frame.loc[0, "history_item_ids"] == (0, 1)
+    assert len(hstu_data.get_eval_dataset("test").frame.loc[0, "history_timestamps"]) == 2
+
+    # R2ec native export maps 0-based IDs to dense 1-based native IDs and truncates to history_max_length.
+    payload = native_payload(cohort, history_max_length=3)
+    assert [row["item_id"] for row in payload["item_info"]] == [1, 2, 3, 0]
+    assert len(payload["test"][0]["history_item_id"]) == 3
+    assert payload["test"][0]["user_id"] == "u"
 
 
 def test_minionerec_preserves_prefix_and_masks_unique_items(cohort, tmp_path):
@@ -91,18 +119,3 @@ def test_minionerec_preserves_prefix_and_masks_unique_items(cohort, tmp_path):
     record = cohort.get_eval_dataset("test").frame.iloc[0].to_dict()
     prompt = bytes(collator._encode_record(record)["input_ids"]).decode()
     assert "<a_1>, <a_2>, <a_0>, <a_1>" in prompt
-
-
-def test_r2ec_cache_only_publishes_verified_assets(tmp_path, monkeypatch):
-    source = tmp_path / "sample.gz"
-    cache = tmp_path / "cache"
-    monkeypatch.setattr(r2ec, "_BASE", tmp_path.as_uri() + "/")
-    digest = hashlib.sha256(b"original").hexdigest()
-    source.write_bytes(b"partial")
-    with pytest.raises(ValueError, match="SHA-256"):
-        r2ec._asset(cache, source.name, digest, download=True)
-    assert not (cache / source.name).exists()
-    source.write_bytes(b"original")
-    r2ec._asset(cache, source.name, digest, download=True)
-    source.unlink()
-    assert r2ec._asset(cache, source.name, digest, download=True).read_bytes() == b"original"

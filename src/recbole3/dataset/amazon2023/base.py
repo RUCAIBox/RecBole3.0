@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import gzip
+import hashlib
+import json
 import sys
 from abc import abstractmethod
 from dataclasses import dataclass, field
@@ -35,6 +38,19 @@ class Amazon2023BaseConfig(DatasetConfig):
         default="modelscope",
         metadata={"help": "Remote source used to snapshot Amazon 2023 raw data."},
     )
+    clean_catalog: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Filter items without a valid title (<=50 words, no HTML span) or numeric price, "
+                "order the item catalog by raw metadata order, and keep only matching reviews."
+            )
+        },
+    )
+    source_path: str | None = field(
+        default=None,
+        metadata={"help": "Optional local directory containing raw gzip files or a pre-saved DatasetDict."},
+    )
 
 
 class Amazon2023BaseParser(BaseDatasetParser):
@@ -45,6 +61,8 @@ class Amazon2023BaseParser(BaseDatasetParser):
 
     def parse(self) -> ParsedData:
         self._validate_source_config()
+        if self.config.source_path is not None:
+            return self._parse_from_source_path(Path(self.config.source_path).expanduser())
         if not self.config.refresh_cache and self._parsed_cache_exists():
             return self._load_parsed_data()
 
@@ -61,14 +79,160 @@ class Amazon2023BaseParser(BaseDatasetParser):
         raw_cache = self._raw_cache()
         raw_cache.get_or_create_frame("reviews.jsonl", self._download_reviews_frame, force=force)
         if self._metadata_enabled():
-            raw_cache.get_or_create_frame("meta.jsonl", self._download_metadata_frame, force=force)
+            refresh_meta = force or (self.config.clean_catalog and self._meta_snapshot_missing_catalog_columns())
+            raw_cache.get_or_create_frame("meta.jsonl", self._download_metadata_frame, force=refresh_meta)
+
+    def _meta_snapshot_missing_catalog_columns(self) -> bool:
+        meta_path = self._raw_metadata_path()
+        if not meta_path.exists() or meta_path.stat().st_size == 0:
+            return False
+        with meta_path.open("r", encoding="utf-8") as handle:
+            first_line = handle.readline().strip()
+        if not first_line:
+            return False
+        try:
+            record = json.loads(first_line)
+        except json.JSONDecodeError:
+            return True
+        return "price" not in record
+
+    def _parse_from_source_path(self, source: Path) -> ParsedData:
+        if (source / "dataset_dict.json").is_file():
+            try:
+                from datasets import load_from_disk
+            except ImportError as exc:
+                raise ImportError("Install recbole3[huggingface] to load a prepared DatasetDict.") from exc
+            data = load_from_disk(str(source))
+            frames = [pd.DataFrame(data[split].to_dict()).assign(author_split=split) for split in ("train", "valid", "test")]
+            records = pd.concat(frames, ignore_index=True).rename(columns={"history_item_id": "history_item_ids"})
+            items = pd.DataFrame(data["item_info"].to_dict())
+            items = items.loc[items[ITEM_ID] != 0].reset_index(drop=True).copy()
+            items["author_item_id"] = items[ITEM_ID]
+            if "description" in items.columns and "description_list" not in items.columns:
+                items["description_list"] = items["description"].map(
+                    lambda val: list(val) if isinstance(val, (list, tuple)) else ([val] if isinstance(val, str) and val else [])
+                )
+                items["description"] = items["description_list"].map(lambda vals: " ".join(str(v) for v in vals))
+            users = records[[USER_ID]].drop_duplicates().reset_index(drop=True).copy()
+            users["raw_user_id"] = users[USER_ID]
+            return ParsedData(interactions=records, user_table=users, item_table=items)
+
+        ratings_gz = source / f"{self.config.category}.csv.gz"
+        meta_gz = source / f"meta_{self.config.category}.jsonl.gz"
+        if ratings_gz.is_file() and meta_gz.is_file():
+            reviews = pd.read_csv(ratings_gz, usecols=["user_id", "parent_asin", "timestamp", "rating"])
+            with gzip.open(meta_gz, "rt", encoding="utf-8") as stream:
+                metadata = pd.DataFrame(json.loads(line) for line in stream)
+            return self._build_parsed_data_from_frames(reviews, metadata)
+
+        raise FileNotFoundError(
+            f"Unsupported source_path '{source}'. Expected either a HuggingFace DatasetDict "
+            f"(containing dataset_dict.json) or '{ratings_gz.name}' and '{meta_gz.name}'."
+        )
 
     def _build_parsed_data(self) -> ParsedData:
         reviews = self._load_raw_reviews_frame()
+        metadata = self._load_raw_metadata_frame() if self._metadata_enabled() else None
+        return self._build_parsed_data_from_frames(reviews, metadata)
+
+    def _build_parsed_data_from_frames(
+        self,
+        reviews: pd.DataFrame,
+        metadata: pd.DataFrame | None,
+    ) -> ParsedData:
+        reviews = amazon2023_utils.filter_reviews_by_time_window(
+            reviews,
+            self.config.start_date,
+            self.config.end_date,
+        )
+        if self.config.clean_catalog:
+            if metadata is None:
+                raise ValueError("clean_catalog=True requires metadata_mode='fields' or 'sentence'.")
+            return self._build_clean_catalog_parsed_data(reviews, metadata)
+
         user_index, item_index = self._build_entity_indexes(reviews)
         interactions = self._build_interactions(reviews)
         user_table = self._build_user_table(user_index)
-        item_table = self._build_item_table(item_index)
+        item_table = self._build_item_table(item_index, metadata=metadata)
+        return ParsedData(interactions=interactions, user_table=user_table, item_table=item_table)
+
+    def _build_clean_catalog_parsed_data(
+        self,
+        reviews: pd.DataFrame,
+        metadata: pd.DataFrame,
+    ) -> ParsedData:
+        rated = set(reviews["parent_asin"].astype(object).tolist())
+        catalog_rows: dict[str, dict[str, Any]] = {}
+        for row in metadata.to_dict("records"):
+            asin = row.get("parent_asin")
+            if asin not in rated:
+                continue
+            title = row.get("title")
+            if title is None or (isinstance(title, float) and pd.isna(title)):
+                continue
+            title_str = str(title)
+            if "<span id" in title_str or len(title_str.split(" ")) > 50:
+                continue
+            price = row.get("price")
+            try:
+                price_val = float(price)
+            except (TypeError, ValueError):
+                continue
+            if pd.isna(price_val):
+                continue
+
+            raw_description = row.get("description")
+            if isinstance(raw_description, str):
+                raw_description = [raw_description]
+            if isinstance(raw_description, list):
+                description_list = list(dict.fromkeys(raw_description))
+            else:
+                description_list = []
+
+            raw_details = row.get("details")
+            if isinstance(raw_details, str):
+                details_str = raw_details
+            elif raw_details is None or (isinstance(raw_details, float) and pd.isna(raw_details)):
+                details_str = "{}"
+            else:
+                details_str = json.dumps(raw_details)
+
+            avg_rating = row.get("average_rating")
+            rating_num = row.get("rating_number")
+            catalog_rows[asin] = {
+                ITEM_ID: asin,
+                "parent_asin": asin,
+                "title": amazon2023_utils.clean_catalog_text(title_str),
+                "description": " ".join(str(part) for part in description_list),
+                "description_list": description_list,
+                "metadata_text": amazon2023_utils.build_metadata_text(row),
+                "average_rating": float(avg_rating) if avg_rating is not None and not pd.isna(avg_rating) else 0.0,
+                "rating_number": int(rating_num) if rating_num is not None and not pd.isna(rating_num) else 0,
+                "store": amazon2023_utils.clean_catalog_text(row.get("store") or ""),
+                "details": details_str,
+            }
+
+        filtered_reviews = reviews.loc[reviews["parent_asin"].isin(catalog_rows)].reset_index(drop=True)
+        user_index = pd.Index(pd.unique(filtered_reviews["user_id"]), name=USER_ID)
+        interactions = self._build_interactions(filtered_reviews)
+        user_table = pd.DataFrame({USER_ID: user_index.astype(object), "raw_user_id": user_index.astype(object)})
+        if catalog_rows:
+            item_table = pd.DataFrame(catalog_rows.values())
+        else:
+            item_table = pd.DataFrame(
+                columns=[
+                    ITEM_ID,
+                    "parent_asin",
+                    "title",
+                    "description",
+                    "description_list",
+                    "metadata_text",
+                    "average_rating",
+                    "rating_number",
+                    "store",
+                    "details",
+                ]
+            )
         return ParsedData(interactions=interactions, user_table=user_table, item_table=item_table)
 
     def _build_entity_indexes(self, reviews: pd.DataFrame) -> tuple[pd.Index, pd.Index]:
@@ -79,19 +243,30 @@ class Amazon2023BaseParser(BaseDatasetParser):
     def _build_user_table(self, user_index: pd.Index) -> pd.DataFrame:
         return pd.DataFrame({USER_ID: user_index.astype(object)})
 
-    def _build_item_table(self, item_index: pd.Index) -> pd.DataFrame:
+    def _build_item_table(
+        self,
+        item_index: pd.Index,
+        *,
+        metadata: pd.DataFrame | None = None,
+    ) -> pd.DataFrame:
         item_table = pd.DataFrame({ITEM_ID: item_index.astype(object)})
         if not self._metadata_enabled():
             return item_table
         if self.config.metadata_mode == "fields":
-            return self._attach_metadata_fields(item_table, item_index)
-        return self._attach_metadata_text(item_table, item_index)
+            return self._attach_metadata_fields(item_table, item_index, metadata=metadata)
+        return self._attach_metadata_text(item_table, item_index, metadata=metadata)
 
     def _metadata_enabled(self) -> bool:
         return self.config.metadata_mode in ("sentence", "fields")
 
-    def _attach_metadata_text(self, item_table: pd.DataFrame, item_index: pd.Index) -> pd.DataFrame:
-        metadata = self._load_raw_metadata_frame()
+    def _attach_metadata_text(
+        self,
+        item_table: pd.DataFrame,
+        item_index: pd.Index,
+        *,
+        metadata: pd.DataFrame | None = None,
+    ) -> pd.DataFrame:
+        metadata = self._load_raw_metadata_frame() if metadata is None else metadata
         metadata = metadata.loc[metadata["parent_asin"].isin(set(item_index))].copy()
         metadata = metadata.drop_duplicates(subset=["parent_asin"], keep="first")
         metadata["metadata_text"] = metadata.apply(amazon2023_utils.build_metadata_text, axis=1)
@@ -104,9 +279,15 @@ class Amazon2023BaseParser(BaseDatasetParser):
         merged["metadata_text"] = merged["metadata_text"].fillna("")
         return merged
 
-    def _attach_metadata_fields(self, item_table: pd.DataFrame, item_index: pd.Index) -> pd.DataFrame:
+    def _attach_metadata_fields(
+        self,
+        item_table: pd.DataFrame,
+        item_index: pd.Index,
+        *,
+        metadata: pd.DataFrame | None = None,
+    ) -> pd.DataFrame:
         """Attach individual metadata columns and a combined text field to the item table."""
-        metadata = self._load_raw_metadata_frame()
+        metadata = self._load_raw_metadata_frame() if metadata is None else metadata
         metadata = metadata.loc[metadata["parent_asin"].isin(set(item_index))].copy()
         metadata = metadata.drop_duplicates(subset=["parent_asin"], keep="first")
         # Clean title using feature_to_sentence which handles list/str types
@@ -122,6 +303,9 @@ class Amazon2023BaseParser(BaseDatasetParser):
         )
         metadata["metadata_text"] = metadata.apply(amazon2023_utils.build_metadata_text, axis=1)
         keep_cols = ["parent_asin", "title", "description", "metadata_text"]
+        for extra_col in ("average_rating", "rating_number", "store", "details"):
+            if extra_col in metadata.columns:
+                keep_cols.append(extra_col)
         merged = item_table.merge(
             metadata[keep_cols],
             how="left",
@@ -148,7 +332,11 @@ class Amazon2023BaseParser(BaseDatasetParser):
 
     def _download_metadata_frame(self) -> pd.DataFrame:
         metadata = self._load_remote_subset(f"raw_meta_{self.config.category}")
-        return amazon2023_utils.dataset_to_frame(metadata, amazon2023_utils.AMAZON2023_META_COLUMNS)
+        return amazon2023_utils.dataset_to_frame(
+            metadata,
+            amazon2023_utils.AMAZON2023_REQUIRED_META_COLUMNS,
+            optional_columns=amazon2023_utils.AMAZON2023_OPTIONAL_META_COLUMNS,
+        )
 
     def _load_remote_subset(self, subset_name: str) -> Any:
         if self.config.download_source == "huggingface":
@@ -192,12 +380,14 @@ class Amazon2023BaseParser(BaseDatasetParser):
             raise ValueError(f"Unsupported metadata_mode '{self.config.metadata_mode}'.")
         if self.config.download_source not in {"huggingface", "modelscope"}:
             raise ValueError(f"Unsupported download_source '{self.config.download_source}'.")
+        if self.config.clean_catalog and not self._metadata_enabled():
+            raise ValueError("clean_catalog=True requires metadata_mode='fields' or 'sentence'.")
 
     def _raw_root_dir(self) -> Path:
         return Path(self.config.download_dir) / "amazon2023" / self.config.download_source / self.config.category / self.config.kcore
 
     def _parsed_root_dir(self) -> Path:
-        return (
+        base = (
             Path(self.config.processed_dir)
             / self.config.name
             / self.config.download_source
@@ -205,6 +395,23 @@ class Amazon2023BaseParser(BaseDatasetParser):
             / self.config.kcore
             / self.config.metadata_mode
         )
+        if self.config.start_date is None and self.config.end_date is None and not self.config.clean_catalog:
+            return base
+        key_payload = json.dumps(
+            {
+                "start_date": self.config.start_date,
+                "end_date": self.config.end_date,
+                "clean_catalog": self.config.clean_catalog,
+            },
+            sort_keys=True,
+        )
+        suffix_parts: list[str] = []
+        if self.config.start_date or self.config.end_date:
+            suffix_parts.append(f"{self.config.start_date or 'min'}_to_{self.config.end_date or 'max'}")
+        if self.config.clean_catalog:
+            suffix_parts.append("clean")
+        digest = hashlib.sha1(key_payload.encode("utf-8")).hexdigest()[:8]
+        return base / f"{'__'.join(suffix_parts)}__{digest}"
 
     @property
     def data_dir(self) -> Path:

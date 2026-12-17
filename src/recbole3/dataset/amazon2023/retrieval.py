@@ -24,14 +24,15 @@ class Amazon2023RetrievalParser(Amazon2023BaseParser):
 
     def _build_interactions(self, reviews: pd.DataFrame) -> pd.DataFrame:
         timestamps = tuple(numeric_or_none(value) for value in reviews["timestamp"].tolist())
-        return pd.DataFrame(
-            {
-                USER_ID: reviews["user_id"].astype(object).tolist(),
-                ITEM_ID: reviews["parent_asin"].astype(object).tolist(),
-                TIMESTAMP: timestamps,
-                LABEL: None,
-            }
-        )
+        data: dict[str, object] = {
+            USER_ID: reviews["user_id"].astype(object).tolist(),
+            ITEM_ID: reviews["parent_asin"].astype(object).tolist(),
+            TIMESTAMP: timestamps,
+            LABEL: None,
+        }
+        if "rating" in reviews.columns:
+            data["rating"] = tuple(numeric_or_none(value) for value in reviews["rating"].tolist())
+        return pd.DataFrame(data)
 
 
 class Amazon2023RetrievalDataset(BaseTaskDataset):

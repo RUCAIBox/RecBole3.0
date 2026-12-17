@@ -8,6 +8,7 @@ import torch
 from torch.utils.data import Dataset
 
 from recbole3.dataset import FrameDataset, ITEM_ID, LABEL, TIMESTAMP, USER_ID
+from recbole3.dataset.base import HISTORY_TIMESTAMP
 from recbole3.model.base import BaseCollator, BaseModelDataset, ModelDatasets
 from recbole3.model.hstu.config import HSTUConfig, HSTU_PADDING_ITEM_ID
 from recbole3.model.sequential import HISTORY_ITEM_IDS
@@ -42,6 +43,11 @@ def build_hstu_histories(
         if pd.isna(record.get(TIMESTAMP)):
             raise ValueError("HSTU requires timestamp on every interaction used for sequence construction.")
         user_id = int(record[USER_ID])
+        if HISTORY_ITEM_IDS in record and HISTORY_TIMESTAMP in record:
+            pre_items = [int(item) for item in record[HISTORY_ITEM_IDS]]
+            pre_ts = [float(ts) for ts in record[HISTORY_TIMESTAMP]]
+            if len(pre_items) == len(pre_ts):
+                history_state[user_id] = list(zip(pre_items, pre_ts))[-history_max_length:]
         user_history = history_state.setdefault(user_id, [])
         history_item_ids.append(tuple(item_id for item_id, _ in user_history))
         history_timestamps.append(tuple(timestamp for _, timestamp in user_history))
@@ -122,9 +128,18 @@ class HSTUModelDataset(
         rows: list[dict[str, Any]] = []
         for _, user_records in records.groupby(USER_ID, sort=False):
             user_rows = user_records.to_dict("records")
+            target_record = dict(user_rows[-1])
+            if HISTORY_ITEM_IDS in target_record and HISTORY_TIMESTAMP in target_record:
+                pre_items = [int(item) for item in target_record[HISTORY_ITEM_IDS]][-history_max_length:]
+                pre_ts = [float(ts) for ts in target_record[HISTORY_TIMESTAMP]][-history_max_length:]
+                if not pre_items:
+                    continue
+                target_record[HISTORY_ITEM_IDS] = tuple(pre_items)
+                target_record[HISTORY_TIMESTAMPS] = tuple(pre_ts)
+                rows.append(target_record)
+                continue
             if len(user_rows) < 2:
                 continue
-            target_record = dict(user_rows[-1])
             prefix_records = user_rows[:-1][-history_max_length:]
             target_record[HISTORY_ITEM_IDS] = tuple(int(record[ITEM_ID]) for record in prefix_records)
             target_record[HISTORY_TIMESTAMPS] = tuple(float(record[TIMESTAMP]) for record in prefix_records)

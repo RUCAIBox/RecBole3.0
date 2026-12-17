@@ -7,13 +7,13 @@ import shutil
 import socket
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 from recbole3.config import RuntimeConfig, instantiate_dataclass
 from recbole3.dataset import get_dataset_spec
-from recbole3.dataset.amazon2023.r2ec import DOMAINS
 from recbole3.evaluation.config import EvalConfig
 from recbole3.model.r2ec.config import R2ecConfig
 from recbole3.model.r2ec.data import native_payload, score_predictions
@@ -22,22 +22,61 @@ from recbole3.pipeline import Pipeline
 from recbole3.utils import require_component_cfg, require_component_name
 
 
-_CATALOG_SHA256 = {
-    "r2ec_instruments": "a53d9fd321a5b438ad1841265608011d6aba3fbd53adc3e084c27b1d43efa06e",
-    "r2ec_games": "80a8e1209853cd3fd0fc0e4b620ea8172c8b5042a6ee7246af98a5c8e2a551ac",
+@dataclass(frozen=True, slots=True)
+class _R2ecBenchmarkSpec:
+    category: str
+    sizes: tuple[int, int, int]
+    catalog_sha256: str
+    hash_algorithm: str
+    python_version: str
+
+
+_BENCHMARKS: dict[str, _R2ecBenchmarkSpec] = {
+    "Musical_Instruments": _R2ecBenchmarkSpec(
+        category="Musical_Instruments",
+        sizes=(27498, 3437, 3438),
+        catalog_sha256="a53d9fd321a5b438ad1841265608011d6aba3fbd53adc3e084c27b1d43efa06e",
+        hash_algorithm="siphash24",
+        python_version="3.10",
+    ),
+    "Video_Games": _R2ecBenchmarkSpec(
+        category="Video_Games",
+        sizes=(50801, 6350, 6351),
+        catalog_sha256="80a8e1209853cd3fd0fc0e4b620ea8172c8b5042a6ee7246af98a5c8e2a551ac",
+        hash_algorithm="siphash13",
+        python_version="3.11",
+    ),
+}
+
+_BENCHMARK_ALIASES: dict[str, str] = {
+    "Musical_Instruments": "Musical_Instruments",
+    "Video_Games": "Video_Games",
+    "r2ec_instruments": "Musical_Instruments",
+    "r2ec_games": "Video_Games",
 }
 
 
-def _matches_catalog(rows: list[dict], name: str) -> bool:
-    return hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest() == _CATALOG_SHA256[name]
+def _resolve_benchmark(category_or_alias: str) -> _R2ecBenchmarkSpec:
+    canonical = _BENCHMARK_ALIASES.get(category_or_alias)
+    if canonical is None:
+        raise ValueError(
+            f"Unsupported R²ec category {category_or_alias!r}. Choose one of {tuple(_BENCHMARKS)}."
+        )
+    return _BENCHMARKS[canonical]
 
 
-def _order_descriptions(rows: list[dict], name: str) -> None:
+def _matches_catalog(rows: list[dict], category: str) -> bool:
+    spec = _resolve_benchmark(category)
+    return hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest() == spec.catalog_sha256
+
+
+def _order_descriptions(rows: list[dict], category: str) -> None:
     """Replay the source list(set(...)) under the original CPython string hash."""
     multi = [row for row in rows if len(row["description"]) > 1]
     if not multi:
         return
-    algorithm, version = ("siphash24", "3.10") if name == "r2ec_instruments" else ("siphash13", "3.11")
+    spec = _resolve_benchmark(category)
+    algorithm, version = spec.hash_algorithm, spec.python_version
     if sys.hash_info.algorithm == algorithm:
         command = [sys.executable]
     elif python := shutil.which(f"python{version}"):
@@ -45,7 +84,7 @@ def _order_descriptions(rows: list[dict], name: str) -> None:
     elif os.name == "nt" and shutil.which("py"):
         command = ["py", f"-{version}"]
     else:
-        raise RuntimeError(f"Install CPython {version} for {name} or provide model.description_order.")
+        raise RuntimeError(f"Install CPython {version} for {spec.category} or provide model.description_order.")
     # Only the standard library is required. The hash seed is read at process start.
     code = "import json, sys; json.dump([list(set(x)) for x in json.load(sys.stdin)], sys.stdout)"
     result = subprocess.run(
@@ -57,10 +96,10 @@ def _order_descriptions(rows: list[dict], name: str) -> None:
         row["description"] = parts
 
 
-def report(path: Path, name: str) -> dict:
+def report(path: Path, category: str) -> dict:
     """Audit the training log without loading private weights or running inference."""
     state = SimpleNamespace(**json.loads(path.read_text(encoding="utf-8")))
-    train, valid, test = DOMAINS[name].sizes
+    train, valid, test = _resolve_benchmark(category).sizes
     interval = train // (24 * 8)
     if state.eval_steps != interval:
         raise ValueError("Trainer evaluation cadence does not match the dataset.")
@@ -83,28 +122,37 @@ class R2ecPipeline(Pipeline):
         model = instantiate_dataclass(R2ecConfig, require_component_cfg(self.cfg, "model"))
         dataset_cfg = require_component_cfg(self.cfg, "dataset")
         name = require_component_name(dataset_cfg, "dataset")
-        if name not in DOMAINS:
-            raise ValueError(f"Unsupported R²ec dataset {name!r}. Choose one of {tuple(DOMAINS)}.")
+        if name != "amazon2023_retrieval":
+            raise ValueError(
+                f"R²ec requires dataset='amazon2023_retrieval' (e.g. +experiment=amazon2023_ts_games), got {name!r}."
+            )
+        category = str(dataset_cfg.get("category", "")).strip()
+        benchmark = _resolve_benchmark(category)
         output = Path(runtime.output_dir).expanduser().resolve()
         output.mkdir(parents=True, exist_ok=True)
-        result = {"stage": model.stage, "dataset": name}
+        result: dict[str, Any] = {"stage": model.stage, "dataset": name, "category": benchmark.category}
         if model.stage == "report":
-            result.update(report(Path(model.trainer_state).expanduser(), name))
+            result.update(report(Path(model.trainer_state).expanduser(), benchmark.category))
         else:
             spec = get_dataset_spec(name)
             dataset = spec.dataset_cls(instantiate_dataclass(spec.config_cls, dataset_cfg))
             data = dataset.prepare(eval_config=EvalConfig(protocol="full", exclude_history=True))
-            payload = native_payload(data, model.description_order)
+            payload = native_payload(
+                data,
+                model.description_order,
+                history_max_length=model.history_max_length,
+                catalog_key=benchmark.category,
+            )
             result["prepared_data"] = self.serialize_prepared_data(data)
         if model.stage == "evaluation":
             metrics = score_predictions(Path(model.predictions).expanduser(), payload)
             result["test"] = {"metrics": metrics, "num_requests": len(payload["test"])}
         elif model.stage in {"prepare", "training"}:
             catalog = payload["item_info"]
-            matched = _matches_catalog(catalog, name)
+            matched = _matches_catalog(catalog, benchmark.category)
             if not matched and not model.description_order:
-                _order_descriptions(catalog, name)
-                matched = _matches_catalog(catalog, name)
+                _order_descriptions(catalog, benchmark.category)
+                matched = _matches_catalog(catalog, benchmark.category)
             result["table_catalog_match"] = matched
             if model.stage == "training" and not result["table_catalog_match"]:
                 raise ValueError("Catalog differs from the R²ec benchmark. Verify the source and description order.")
@@ -112,7 +160,7 @@ class R2ecPipeline(Pipeline):
             export_dataset(payload, native_dir)
             result["native_dataset"] = str(native_dir)
             if model.stage == "training":
-                result.update(run_training(model, runtime.seed, DOMAINS[name].category, native_dir, output))
+                result.update(run_training(model, runtime.seed, benchmark.category, native_dir, output))
                 ranking = selected_ranking(output / "fit", result["selected_step"], model.resume_checkpoint)
                 result["ranking_verified"] = ranking.is_file()
                 if not result["ranking_verified"] and ranking.parent.parent == output / "fit":

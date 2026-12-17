@@ -73,12 +73,12 @@ RecBole3.0 is developed and maintained by members from [RUCAIBox](http://aibox.r
 
 ### Datasets (Amazon 2023)
 
-| Split | Dataset | Config | #Users | #Items | #Inter. | Sparsity |
-| ----- | ------- | ------ | -----: | -----: | ------: | -------: |
-| LOO (5-core) | Instruments | `amazon2023_retrieval` | 57,439 | 24,587 | 511,836 | 99.964% |
-| LOO (5-core) | Scientific | `amazon2023_retrieval` | 50,985 | 25,848 | 412,947 | 99.969% |
-| TS (8:1:1) | Instruments | `r2ec_instruments` | 15,656 | 10,320 | 50,029 | 99.969% |
-| TS (8:1:1) | Games | `r2ec_games` | 29,230 | 10,144 | 92,732 | 99.969% |
+| Split | Dataset | Config / Preset | #Users | #Items | #Inter. | Sparsity |
+| ----- | ------- | --------------- | -----: | -----: | ------: | -------: |
+| LOO (5-core) | Instruments | `dataset=amazon2023_retrieval` (`Musical_Instruments`) | 57,439 | 24,587 | 511,836 | 99.964% |
+| LOO (5-core) | Scientific | `dataset=amazon2023_retrieval` (`Industrial_and_Scientific`) | 50,985 | 25,848 | 412,947 | 99.969% |
+| TS (8:1:1) | Instruments | `+experiment=amazon2023_ts_instruments` | 15,656 | 10,320 | 50,029 | 99.969% |
+| TS (8:1:1) | Games | `+experiment=amazon2023_ts_games` | 29,230 | 10,144 | 92,732 | 99.969% |
 
 ### Evaluation Settings
 
@@ -86,7 +86,11 @@ RecBole3.0 is developed and maintained by members from [RUCAIBox](http://aibox.r
 runtime:
   seed: 42
 dataset:
-  name: amazon2023_retrieval  # amazon2023_retrieval | r2ec_instruments | r2ec_games
+  name: amazon2023_retrieval
+  kcore: 5core
+  # LOO: default split (leave_one_out, per_user: true)
+  # TS:  +experiment=amazon2023_ts_instruments | amazon2023_ts_games
+  #      (start_date / end_date, clean_catalog: true, split: ratio 8:1:1, per_user: false)
 model:
   history_max_length: 20
   num_beams: 20
