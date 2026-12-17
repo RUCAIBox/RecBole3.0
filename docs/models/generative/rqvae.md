@@ -60,13 +60,22 @@ Full schema: [`configs/model/rqvae.yaml`](../../../configs/model/rqvae.yaml) and
 | Key | Default (YAML) | Description |
 |---|---|---|
 | `model.hidden_sizes` | `[2048, 1024, 512, 256]` | MLP encoder hidden sizes (mirrored by the decoder) |
-| `model.codebook_num` / `codebook_size` / `codebook_dim` | `4` / `512` / `128` | Number of residual levels, codes per level, and code vector dimension |
-| `model.vq_type` / `ema_decay` / `beta` | `ema` / `0.99` / `0.25` | Vector quantizer variant (`vq`, `ema`, `simvq`), EMA decay, and commitment weight |
-| `model.sk_epsilon` / `sk_iters` | `0.003` / `50` | Sinkhorn-Knopp optimal-transport regularization during quantization/inference |
-| `model.sem_emb_file` / `sent_emb_model` / `sem_emb_pca` | `sentence_t5.npy` / `sentence-transformers/sentence-t5-base` / `0` | Cached `.npy` path, SentenceTransformer encoder when missing, and optional PCA dim (`0` = full dim) |
+| `model.codebook_num` | `4` | Number of residual quantization levels |
+| `model.codebook_size` | `512` | Number of codes per quantization level |
+| `model.codebook_dim` | `128` | Embedding dimension of each codebook vector |
+| `model.vq_type` | `ema` | Vector quantizer variant (`vq`, `ema`, or `simvq`) |
+| `model.ema_decay` | `0.99` | Exponential moving average decay rate (used when `vq_type=ema`) |
+| `model.beta` | `0.25` | Commitment loss weight |
+| `model.sk_epsilon` | `0.003` | Sinkhorn-Knopp optimal-transport regularization coefficient |
+| `model.sk_iters` | `50` | Number of Sinkhorn-Knopp iterations during quantization/inference |
+| `model.sem_emb_file` | `sentence_t5.npy` | Cached item semantic embeddings `.npy` path |
+| `model.sent_emb_model` | `sentence-transformers/sentence-t5-base` | SentenceTransformer encoder used when `sem_emb_file` is missing |
+| `model.sem_emb_pca` | `0` | Optional PCA output dimension (`0` keeps full embedding dimension) |
 | `model.sid_collision_handling` | `extend` | Resolve duplicate SIDs via extra disambiguation digit (`extend`) or iterative Sinkhorn (`sinkhorn`) |
-| `model.sid_output_format` / `sid_output_file` | `int` / `item_sids.json` | Output schema (`int` or `minionerec_index`) and filename under `runtime.output_dir` |
-| `trainer.monitor` / `max_epochs` | `collision_rate` / `100` | Monitored tokenizer metric and epoch budget |
+| `model.sid_output_format` | `int` | Output schema (`int` or `minionerec_index`) |
+| `model.sid_output_file` | `item_sids.json` | Exported SID JSON filename under `runtime.output_dir` |
+| `trainer.monitor` | `collision_rate` | Monitored tokenizer metric for checkpoint selection |
+| `trainer.max_epochs` | `100` | Maximum training epoch budget |
 
 ---
 

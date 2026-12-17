@@ -62,13 +62,24 @@ Full schema: [`configs/model/lares.yaml`](../../../configs/model/lares.yaml) and
 | Key | Default (YAML) | Description |
 |---|---|---|
 | `model.stage` | `SL` | Training stage: `SL` (supervised) or `RL` (GRPO reinforcement learning) |
-| `model.n_pre_layers` / `n_core_layers` / `hidden_size` / `n_heads` | `2` / `2` / `64` / `2` | Pre-encoder depth, recurrent core depth, hidden width, and attention heads |
-| `model.mean_recurrence` / `sampling_scheme` | `3` / `poisson-lognormal` | Mean training recurrence steps and step sampler (`poisson-lognormal`, `uniform`, `constant`, `non-recurrent`, etc.) |
-| `model.state_init_method` / `adapter_type` | `normal` / `add` | Initial latent state scheme (`zero`, `normal`, `normal_zero`) and fusion adapter (`add`, `concat`, `linear`) |
+| `model.n_pre_layers` | `2` | Number of pre-encoder transformer layers |
+| `model.n_core_layers` | `2` | Number of recurrent core transformer layers |
+| `model.hidden_size` | `64` | Hidden representation width |
+| `model.n_heads` | `2` | Number of attention heads per layer |
+| `model.mean_recurrence` | `3` | Mean number of training recurrence steps |
+| `model.sampling_scheme` | `poisson-lognormal` | Training recurrence step sampler (`poisson-lognormal`, `uniform`, `constant`, `non-recurrent`, etc.) |
+| `model.state_init_method` | `normal` | Initial latent state initialization scheme (`zero`, `normal`, or `normal_zero`) |
+| `model.adapter_type` | `add` | Fusion adapter between input and recurrent state (`add`, `concat`, or `linear`) |
 | `model.test_recurrence_ratios` | `[0.25, 0.5, 1, 2]` | Multipliers of `mean_recurrence` evaluated at test time |
-| `model.tau` / `alpha` / `gamma` / `sem_func` | `1.0` / `0.2` / `0.1` / `dot` | Contrastive temperature, inter-/intra-sequence loss weights, and similarity (`dot` or `cos`) |
+| `model.tau` | `1.0` | Contrastive temperature |
+| `model.alpha` | `0.2` | Inter-sequence contrastive loss weight |
+| `model.gamma` | `0.1` | Intra-sequence contrastive loss weight |
+| `model.sem_func` | `dot` | Similarity function (`dot` or `cos`) |
 | `model.pretrain_model_path` | `null` | SL checkpoint path required when `model.stage=RL` |
-| `model.k` / `beta` / `group_num` / `reward_metric` | `10` / `1.0` / `4` / `recall` | GRPO top-K, KL penalty, group rollout size, and reward (`recall` or `ndcg`) |
+| `model.k` | `10` | Top-K cutoff used for GRPO reward computation |
+| `model.beta` | `1.0` | GRPO KL divergence penalty weight |
+| `model.group_num` | `4` | Number of sampled rollouts per group in GRPO |
+| `model.reward_metric` | `recall` | GRPO reward metric (`recall` or `ndcg`) |
 
 ---
 

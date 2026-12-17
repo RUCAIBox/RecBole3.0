@@ -59,12 +59,20 @@ Full schema: [`configs/model/rankmixer.yaml`](../../../configs/model/rankmixer.y
 
 | Key | Default (YAML) | Description |
 |---|---|---|
-| `model.num_features` / `feature_columns` | `22` / `feature_0..feature_21` | Number of tabular feature fields and their column names |
+| `model.num_features` | `22` | Number of tabular input feature fields |
+| `model.feature_columns` | `[feature_0, ..., feature_21]` | Ordered list of tabular feature column names |
 | `model.hash_size` | `1000000` | Feature hashing vocabulary size (must match `dataset.hash_size`) |
-| `model.embedding_dim` / `dim_multiplier` | `16` / `2` | Per-field embedding width and token-width multiplier (`num_features * dim_multiplier`) |
-| `model.num_layers` / `num_heads` / `use_add_norm` | `2` / `null` / `true` | RankMixer depth, token-mixing head count (`null` defaults to `num_features`), and residual LayerNorm |
-| `model.ffn_multiplier` / `mix_hidden_dims` / `dropout` | `4` / `[256, 128, 64, 32]` / `0.2` | Per-token FFN expansion ratio and final prediction MLP head |
-| `trainer.eval.protocol` / `metrics` / `monitor` | `labeled` / `auc, logloss` / `auc` | Point-wise ranking protocol and monitored metric |
+| `model.embedding_dim` | `16` | Per-field embedding width |
+| `model.dim_multiplier` | `2` | Token-width multiplier (`num_features * dim_multiplier`) |
+| `model.num_layers` | `2` | Number of RankMixer layers |
+| `model.num_heads` | `null` | Token-mixing head count (`null` defaults to `num_features`) |
+| `model.use_add_norm` | `true` | Whether to apply residual LayerNorm around mixing blocks |
+| `model.ffn_multiplier` | `4` | Per-token FFN hidden expansion ratio |
+| `model.mix_hidden_dims` | `[256, 128, 64, 32]` | Hidden dimensions of the final prediction MLP head |
+| `model.dropout` | `0.2` | Dropout rate applied in the mixing and prediction layers |
+| `trainer.eval.protocol` | `labeled` | Point-wise labeled CTR/ranking evaluation protocol |
+| `trainer.eval.metrics` | `[{name: auc}, {name: logloss}]` | Reported point-wise evaluation metrics (`auc`, `logloss`) |
+| `trainer.monitor` | `auc` | Monitored validation metric for early stopping and checkpointing |
 
 ---
 

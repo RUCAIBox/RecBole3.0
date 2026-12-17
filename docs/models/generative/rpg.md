@@ -61,14 +61,26 @@ Full schema: [`configs/model/rpg.yaml`](../../../configs/model/rpg.yaml) and [`R
 
 | Key | Default (YAML) | Description |
 |---|---|---|
-| `model.semantic_id_file` / `semantic_embedding_file` | `""` / `""` | Optional precomputed raw OPQ SID JSON or `.npy` embeddings; auto-generated & cached when empty |
-| `model.sent_emb_model` / `sent_emb_pca` | `sentence-transformers/sentence-t5-base` / `128` | Text encoder and PCA output dimension for OPQ tokenization |
-| `model.n_codebook` / `codebook_size` / `opq_use_gpu` | `32` / `256` / `false` | Long Semantic ID length, per-codebook size, and Faiss GPU toggle |
+| `model.semantic_id_file` | `""` | Optional precomputed raw OPQ SID JSON path (auto-generated and cached when empty) |
+| `model.semantic_embedding_file` | `""` | Optional precomputed `.npy` item embeddings path (auto-generated when empty) |
+| `model.sent_emb_model` | `sentence-transformers/sentence-t5-base` | Text encoder used to extract item embeddings for OPQ tokenization |
+| `model.sent_emb_pca` | `128` | PCA output dimension applied before OPQ quantization |
+| `model.n_codebook` | `32` | Long Semantic ID length (number of OPQ sub-quantizers) |
+| `model.codebook_size` | `256` | Number of codes per OPQ codebook |
+| `model.opq_use_gpu` | `false` | Whether to accelerate Faiss OPQ training on GPU |
 | `model.max_item_seq_len` | `20` | Maximum history length (aligned with README benchmarks) |
-| `model.n_embd` / `n_layer` / `n_head` / `n_inner` | `448` / `2` / `4` / `1024` | GPT-2 backbone dimensions (`n_embd` should be divisible by `n_head`) |
+| `model.n_embd` | `448` | GPT-2 backbone hidden width (must be divisible by `n_head`) |
+| `model.n_layer` | `2` | Number of GPT-2 backbone layers |
+| `model.n_head` | `4` | Number of attention heads per layer |
+| `model.n_inner` | `1024` | GPT-2 feed-forward inner dimension |
 | `model.temperature` | `0.03` | Softmax temperature for parallel code prediction |
-| `model.use_decoding_graph` / `num_beams` / `n_edges` / `propagation_steps` | `false` / `50` / `50` / `3` | Graph-constrained decoding toggle and search parameters |
-| `trainer.max_epochs` / `warmup_steps` / `max_grad_norm` | `150` / `500` / `1.0` | Cosine step-scheduled `AdamW` (`lr=0.001`, `eval_batch_size=32`) |
+| `model.use_decoding_graph` | `false` | Whether to enable graph-constrained decoding during inference |
+| `model.num_beams` | `50` | Beam width for graph-constrained decoding |
+| `model.n_edges` | `50` | Number of neighbor edges per node in the decoding graph |
+| `model.propagation_steps` | `3` | Number of graph propagation steps during decoding |
+| `trainer.max_epochs` | `150` | Maximum training epochs (cosine step-scheduled `AdamW`, `lr=0.001`, `eval_batch_size=32`) |
+| `trainer.warmup_steps` | `500` | Linear learning-rate warmup steps |
+| `trainer.max_grad_norm` | `1.0` | Gradient clipping norm |
 
 ---
 

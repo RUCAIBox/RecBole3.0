@@ -64,13 +64,23 @@ Full schema: [`configs/model/agentcf.yaml`](../../../configs/model/agentcf.yaml)
 
 | Key | Default (YAML) | Description |
 |---|---|---|
-| `model.api_base_url` / `api_model_name` / `api_key_env` | `https://api.openai.com/v1` / `gpt-4o-mini` / `OPENAI_API_KEY` | OpenAI-compatible base URL, chat model name, and API key env var |
-| `model.embedding_model` / `api_batch` / `chat_api_batch` | `text-embedding-ada-002` / `20` / `10` | Embedding model (for `rag`) and async API batch sizes |
-| `model.all_update_rounds` / `update_neg_item` | `2` / `false` | Collaborative reflection rounds per batch and negative-item update toggle |
-| `model.evaluation_mode` / `item_representation` | `basic` / `direct` | Evaluation style (`basic`, `sequential`, `rag`) and item representation (`direct`, `rag`) |
-| `model.recall_budget` / `has_gt` / `match_rule` | `20` / `true` / `fuzzy` | Candidate pool size, ground-truth inclusion, and response parser (`fuzzy` or `exact`) |
+| `model.api_base_url` | `https://api.openai.com/v1` | OpenAI-compatible API base URL |
+| `model.api_model_name` | `gpt-4o-mini` | Chat model name used for agent simulation and ranking |
+| `model.api_key_env` | `OPENAI_API_KEY` | Environment variable holding the API key |
+| `model.embedding_model` | `text-embedding-ada-002` | Embedding model name (used when `item_representation=rag` or `evaluation_mode=rag`) |
+| `model.api_batch` | `20` | Async batch size for embedding API requests |
+| `model.chat_api_batch` | `10` | Async batch size for chat completion API requests |
+| `model.all_update_rounds` | `2` | Number of collaborative reflection rounds per batch |
+| `model.update_neg_item` | `false` | Whether to update memory for negative items during reflection |
+| `model.evaluation_mode` | `basic` | Evaluation style (`basic`, `sequential`, or `rag`) |
+| `model.item_representation` | `direct` | Item representation mode (`direct` or `rag`) |
+| `model.recall_budget` | `20` | Number of candidates in the evaluation pool |
+| `model.has_gt` | `true` | Whether to guarantee ground-truth inclusion in the candidate pool |
+| `model.match_rule` | `fuzzy` | Response matching parser (`fuzzy` or `exact`) |
 | `model.domain` | `cd` | Prompt domain wording (`cd` or `movie`) |
-| `model.record_path` / `save_agent_state` / `load_agent_state_path` | `outputs/agentcf_records` / `true` / `""` | Interaction record directory and agent-memory checkpointing |
+| `model.record_path` | `outputs/agentcf_records` | Directory for saving interaction records and agent state |
+| `model.save_agent_state` | `true` | Whether to persist learned agent memory checkpoints |
+| `model.load_agent_state_path` | `""` | Path to a saved agent-memory checkpoint to resume from |
 
 ---
 

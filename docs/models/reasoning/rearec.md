@@ -98,12 +98,17 @@ Full schema: [`configs/model/rearec.yaml`](../../../configs/model/rearec.yaml) a
 | `model.learning_strategy` | `prl` | `erl` (ensemble + KL diversity) or `prl` (progressive CE + contrastive noise) |
 | `model.reason_step` | `2` | Number of autoregressive reasoning steps $K$ (`0` disables reasoning) |
 | `model.temperature` | `0.07` | Base softmax temperature for retrieval scoring |
-| `model.loss_type` / `num_negatives` | `auto` / `128` | `auto` uses full-vocab `ce` for SASRec and `sampled_softmax` for HSTU; can force `ce` or `sampled_softmax` |
+| `model.loss_type` | `auto` | Retrieval loss (`auto` uses full-vocab `ce` for SASRec and `sampled_softmax` for HSTU; can force `ce` or `sampled_softmax`) |
+| `model.num_negatives` | `128` | Number of negative samples per step when using `sampled_softmax` |
 | `model.normalize_embeddings` | `true` | L2-normalize user/item embeddings before scoring (effective for `backbone=hstu` only) |
 | `model.kl_weight` | `0.05` | ERL KL-diversity weight (`0` disables KL) |
-| `model.pl_weight` / `temp_scale` | `1.0` / `5.0` | PRL progressive-CE weight and decay base $\alpha$ |
-| `model.cl_weight` / `noise_factor` / `warmup_epochs` | `1.0` / `0.01` / `0` | PRL contrastive weight, Gaussian noise std, and noise-suppression warmup epochs (`0` = always active) |
-| `model.dropout` / `wrapper_dropout` | `0.5` / `0.2` | Backbone dropout vs. lighter reasoning-wrapper input dropout (kept lower so PRL noise isn't drowned out) |
+| `model.pl_weight` | `1.0` | PRL progressive cross-entropy loss weight |
+| `model.temp_scale` | `5.0` | PRL temperature decay base $\alpha$ across reasoning steps |
+| `model.cl_weight` | `1.0` | PRL contrastive loss weight |
+| `model.noise_factor` | `0.01` | Standard deviation of Gaussian noise injected in PRL |
+| `model.warmup_epochs` | `0` | Number of noise-suppression warmup epochs (`0` = noise always active) |
+| `model.dropout` | `0.5` | Sequence encoder backbone dropout rate |
+| `model.wrapper_dropout` | `0.2` | Lighter reasoning-wrapper input dropout (kept lower so PRL noise is not drowned out) |
 | `model.history_max_length` | `20` | Max sequence length (aligned with README benchmarks) |
 
 ---

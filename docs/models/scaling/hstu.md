@@ -67,13 +67,21 @@ Full schema: [`configs/model/hstu.yaml`](../../../configs/model/hstu.yaml) and [
 | Key | Default (YAML) | Description |
 |---|---|---|
 | `model.history_max_length` | `20` | Maximum history length (aligned with README benchmarks) |
-| `model.embedding_dim` / `num_layers` / `num_heads` | `64` / `4` / `2` | Item/hidden width, HSTU block depth, and attention head count |
-| `model.attention_dim` / `linear_hidden_dim` | `32` / `32` | Per-head Q/K attention dimension and per-head V/U output dimension |
-| `model.input_dropout_rate` / `linear_dropout_rate` / `attn_dropout_rate` | `0.5` / `0.5` / `0.0` | Dropout rates on embeddings, linear outputs, and attention weights |
-| `model.temperature` / `normalize_embeddings` | `0.05` / `true` | Retrieval logit temperature and L2 embedding normalization |
+| `model.embedding_dim` | `64` | Item embedding and hidden representation width |
+| `model.num_layers` | `4` | Number of stacked HSTU blocks |
+| `model.num_heads` | `2` | Number of attention heads per HSTU block |
+| `model.attention_dim` | `32` | Per-head Q/K attention dimension |
+| `model.linear_hidden_dim` | `32` | Per-head V/U linear projection output dimension |
+| `model.input_dropout_rate` | `0.5` | Dropout rate applied to input item embeddings |
+| `model.linear_dropout_rate` | `0.5` | Dropout rate applied to linear output projections |
+| `model.attn_dropout_rate` | `0.0` | Dropout rate applied to attention weights |
+| `model.temperature` | `0.05` | Retrieval logit softmax temperature |
+| `model.normalize_embeddings` | `true` | Whether to L2-normalize user and item embeddings before scoring |
 | `model.num_time_buckets` | `128` | Number of relative time-delta buckets |
 | `model.num_negatives` | `512` | Negatives per position for sampled softmax (`<= 0` switches to exact full-catalog CE) |
-| `trainer.max_epochs` / `batch_size` / `eval.exclude_history` | `100` / `128` / `false` | Full training schedule aligned with README benchmarks |
+| `trainer.max_epochs` | `100` | Maximum training epochs (aligned with README benchmarks) |
+| `trainer.batch_size` | `128` | Training batch size |
+| `trainer.eval.exclude_history` | `false` | Whether to mask seen history items during evaluation (aligned with README benchmarks) |
 
 ---
 

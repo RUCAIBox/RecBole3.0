@@ -97,16 +97,32 @@ Full schema: [`configs/model/etegrec.yaml`](../../../configs/model/etegrec.yaml)
 
 | Key | Default (YAML) | Description |
 |---|---|---|
-| `model.semantic_emb_file` / `semantic_hidden_size` | `""` / `256` | Precomputed `.npy` item embeddings (bare filenames resolve under `dataset.data_dir`) and raw dimension |
-| `model.sent_emb_model` / `sem_emb_pca` | `""` / `0` | Optional SentenceTransformer auto-encoder when `semantic_emb_file` is missing, plus optional PCA projection (`0` disables) |
+| `model.semantic_emb_file` | `""` | Precomputed `.npy` item embeddings (bare filenames resolve under `dataset.data_dir`) |
+| `model.semantic_hidden_size` | `256` | Raw item semantic embedding dimension |
+| `model.sent_emb_model` | `""` | Optional SentenceTransformer encoder used to auto-generate embeddings when `semantic_emb_file` is missing |
+| `model.sem_emb_pca` | `0` | Optional PCA output dimension applied to item embeddings (`0` disables PCA) |
 | `model.rqvae_path` | `""` | Pretrained RQ-VAE checkpoint from Stage 2 (`best_collision_model.pth`) |
-| `model.num_emb_list` / `code_num` / `code_length` | `[256,256,256]` / `256` / `4` | RQ-VAE codebook sizes and total SID length (including collision token) |
-| `model.kl_tau` / `kl_logit_mode` | `0.1` / `cos` | Temperature and logit normalization (`raw`, `zscore`, `cos`) for discrete KL alignment |
-| `model.adapter_layers` / `adapter_activation` / `adapter_dropout` | `[256]` / `gelu` / `0.0` | Optional multi-layer MLP hidden dims and activation (`relu`, `gelu`, `silu`, etc.) for `enc_adapter` / `dec_adapter` |
-| `trainer.lr_rec` / `lr_id` / `warm_epoch` / `cycle` | `0.005` / `0.0001` / `10` / `2` | Recommender vs. tokenizer learning rates, initial rec-only warmup epochs, and alternating cadence |
-| `trainer.rec_kl_loss`, `rec_dec_cl_loss`, `id_kl_loss`, `id_dec_cl_loss` | `0.01`, `0.03`, `0.0001`, `0.0003` | Alignment loss weights for joint recommender/tokenizer optimization |
-| `trainer.finetune_enabled` / `finetune_epochs` / `finetune_lr` | `true` / `100` / `0.0005` | Post-joint recommender-only finetuning with frozen tokenizer |
-| `trainer.eval_batch_size` / `model.num_beams` | `32` / `20` | Beam-search generation batch size and beam width at validation/test |
+| `model.num_emb_list` | `[256, 256, 256]` | Per-level RQ-VAE codebook sizes |
+| `model.code_num` | `256` | Number of tokens per semantic ID code position |
+| `model.code_length` | `4` | Total semantic ID length (including the collision disambiguation token) |
+| `model.kl_tau` | `0.1` | Temperature for discrete KL alignment logits |
+| `model.kl_logit_mode` | `cos` | Logit normalization mode (`raw`, `zscore`, or `cos`) for discrete KL alignment |
+| `model.adapter_layers` | `[256]` | Hidden layer dimensions of the MLP `enc_adapter` / `dec_adapter` projections |
+| `model.adapter_activation` | `gelu` | Activation function (`relu`, `gelu`, `silu`, etc.) used in adapter MLPs |
+| `model.adapter_dropout` | `0.0` | Dropout rate applied inside adapter MLPs |
+| `model.num_beams` | `20` | Beam width used during validation and test generation |
+| `trainer.lr_rec` | `0.005` | Learning rate for the generative recommender |
+| `trainer.lr_id` | `0.0001` | Learning rate for the RQ-VAE tokenizer during joint optimization |
+| `trainer.warm_epoch` | `10` | Number of initial recommender-only warmup epochs before joint optimization |
+| `trainer.cycle` | `2` | Alternating update cadence between recommender and tokenizer |
+| `trainer.rec_kl_loss` | `0.01` | Recommender-side discrete KL alignment loss weight |
+| `trainer.rec_dec_cl_loss` | `0.03` | Recommender-side decoder contrastive alignment loss weight |
+| `trainer.id_kl_loss` | `0.0001` | Tokenizer-side discrete KL alignment loss weight |
+| `trainer.id_dec_cl_loss` | `0.0003` | Tokenizer-side decoder contrastive alignment loss weight |
+| `trainer.finetune_enabled` | `true` | Whether to run post-joint recommender-only finetuning with a frozen tokenizer |
+| `trainer.finetune_epochs` | `100` | Maximum epochs for post-joint recommender-only finetuning |
+| `trainer.finetune_lr` | `0.0005` | Learning rate for post-joint recommender-only finetuning |
+| `trainer.eval_batch_size` | `32` | Beam-search generation batch size at validation and test |
 
 ---
 

@@ -71,15 +71,24 @@ Full schema: [`configs/model/starec.yaml`](../../../configs/model/starec.yaml) a
 
 | Key | Default (YAML) | Description |
 |---|---|---|
-| `model.backend` | `openai` | `openai` (OpenAI Python SDK) or `deterministic` (offline smoke test) |
-| `model.api_base_url` / `api_model_name` / `api_key_env` | `https://api.openai.com/v1` / `gpt-4o-mini` / `OPENAI_API_KEY` | OpenAI SDK base URL (note: `/v1`, **not** `/v1/chat/completions`), model ID, and API key env var |
-| `model.history_min_length` / `history_max_length` | `30` / `40` | Eligible user history length bounds |
-| `model.train_init_interactions` / `reflection_mode` | `20` / `discrepancy-only` | Initial interactions for memory warmup and reflection policy (`discrepancy-only`, `always`, `none`) |
-| `model.selected_user_count` / `selected_user_ids_path` | `1000` / `null` | User cap (`-1` = all eligible) or explicit disjoint user-id JSONL from `tools.starec_training split-users` |
-| `model.feedback_score_field` / `feedback_positive_threshold` | `null` / `0.0` | Raw score column (e.g., `overall`) and threshold (`> threshold` = liked; e.g., `3` for Amazon 5-star ratings) |
-| `model.item_text_template` / `item_text_field` | `null` / `title` | Format string over `item_table` columns (e.g., `'{title}. Artist/brand: {brand}'`) |
-| `model.async_dispatch` / `api_batch` | `false` / `1` | Concurrent user-sequence API dispatch |
-| `model.memory_load_path` / `memory_save_path` | `null` / `starec_memories.jsonl` | Reload or persist serialized user memories |
+| `model.backend` | `openai` | Backend implementation: `openai` (OpenAI Python SDK) or `deterministic` (offline smoke test) |
+| `model.api_base_url` | `https://api.openai.com/v1` | OpenAI SDK base URL (note: `/v1`, **not** `/v1/chat/completions`) |
+| `model.api_model_name` | `gpt-4o-mini` | Chat model ID used for ranking and reflection |
+| `model.api_key_env` | `OPENAI_API_KEY` | Environment variable holding the API key |
+| `model.history_min_length` | `30` | Minimum user history length required for eligibility |
+| `model.history_max_length` | `40` | Maximum user history length retained |
+| `model.train_init_interactions` | `20` | Number of initial interactions used for memory warmup |
+| `model.reflection_mode` | `discrepancy-only` | Memory reflection policy (`discrepancy-only`, `always`, or `none`) |
+| `model.selected_user_count` | `1000` | Maximum number of evaluated users (`-1` = all eligible) |
+| `model.selected_user_ids_path` | `null` | Optional explicit disjoint user-ID JSONL path from `tools.starec_training split-users` |
+| `model.feedback_score_field` | `null` | Raw rating/score column name (e.g., `overall`) used to derive binary feedback |
+| `model.feedback_positive_threshold` | `0.0` | Positive feedback threshold (`> threshold` = liked; e.g., `3` for Amazon 5-star ratings) |
+| `model.item_text_template` | `null` | Optional format string over `item_table` columns (e.g., `'{title}. Artist/brand: {brand}'`) |
+| `model.item_text_field` | `title` | Fallback `item_table` column used as item text when `item_text_template` is unset |
+| `model.async_dispatch` | `false` | Whether to dispatch user-sequence API calls concurrently |
+| `model.api_batch` | `1` | Concurrency batch size when `async_dispatch=true` |
+| `model.memory_load_path` | `null` | Optional path to reload previously serialized user memories |
+| `model.memory_save_path` | `starec_memories.jsonl` | Output path for persisting serialized user memories |
 | `model.teacher_trace_path` | `null` | When set, writes train-only init/ranking/reflection traces for SFT/RL export |
 
 ---

@@ -81,12 +81,21 @@ Full schema: [`configs/model/lcrec.yaml`](../../../configs/model/lcrec.yaml) and
 |---|---|---|
 | `model.sid_file` | `""` *(required)* | Path to 0-based `item_sids.json` |
 | `model.model_name_or_path` | `"Qwen/Qwen2.5-1.5B"` | Base causal LLM local path or HF Hub ID |
-| `model.attn_implementation` / `torch_dtype` | `sdpa` / `bfloat16` | Attention backend (`sdpa`, `eager`, or `flash_attention_2`) and weight dtype |
-| `model.use_lora`, `lora_r`, `lora_alpha` | `false`, `8`, `32` | Toggle LoRA; keeps `lora_modules_to_save: [embed_tokens, lm_head]` trainable for new SID tokens |
-| `model.max_item_seq_len` / `max_source_length` | `20` / `1024` | Recent history window and max prompt token length |
-| `model.train_batch_size` / `num_train_epochs` / `learning_rate` | `16` / `4` / `2e-5` | HF `Trainer` optimization settings (`deepspeed` also supported) |
-| `model.num_beams` / `test_prompt_ids` / `topk` | `20` / `"0,1"` / `[5, 10, 20]` | Beam width, evaluated prompt template IDs (`"all"` or comma-separated), and Top-K cutoffs |
-| `model.pipeline_stage` / `model_checkpoint_path` | `training` / `null` | `training` (SFT + eval) or `evaluation` (eval saved checkpoint) |
+| `model.attn_implementation` | `sdpa` | Attention backend (`sdpa`, `eager`, or `flash_attention_2`) |
+| `model.torch_dtype` | `bfloat16` | Model weight dtype |
+| `model.use_lora` | `false` | Whether to enable LoRA (keeps `lora_modules_to_save: [embed_tokens, lm_head]` trainable for new SID tokens) |
+| `model.lora_r` | `8` | LoRA rank |
+| `model.lora_alpha` | `32` | LoRA scaling factor |
+| `model.max_item_seq_len` | `20` | Maximum recent history items included in the prompt |
+| `model.max_source_length` | `1024` | Maximum tokenized prompt length |
+| `model.train_batch_size` | `16` | Per-device training batch size for HF `Trainer` (`deepspeed` also supported) |
+| `model.num_train_epochs` | `4` | Number of SFT training epochs |
+| `model.learning_rate` | `2e-5` | Optimizer learning rate |
+| `model.num_beams` | `20` | Constrained beam-search width |
+| `model.test_prompt_ids` | `"0,1"` | Prompt template IDs evaluated at test time (`"all"` or comma-separated indices) |
+| `model.topk` | `[5, 10, 20]` | Reported Top-K ranking cutoffs |
+| `model.pipeline_stage` | `training` | Execution stage: `training` (SFT + eval) or `evaluation` (eval saved checkpoint) |
+| `model.model_checkpoint_path` | `null` | Saved checkpoint directory loaded when `pipeline_stage=evaluation` |
 
 ---
 

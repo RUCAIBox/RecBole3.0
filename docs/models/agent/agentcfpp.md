@@ -62,13 +62,25 @@ Full schema: [`configs/model/agentcfpp.yaml`](../../../configs/model/agentcfpp.y
 
 | Key | Default (YAML) | Description |
 |---|---|---|
-| `model.api_base_url` / `api_model_name` / `api_key_env` | `https://api.openai.com/v1` / `gpt-4o-mini` / `OPENAI_API_KEY` | OpenAI-compatible base URL, chat model ID, and API key env var |
+| `model.api_base_url` | `https://api.openai.com/v1` | OpenAI-compatible API base URL |
+| `model.api_model_name` | `gpt-4o-mini` | Chat model ID used for agent reflection and ranking |
+| `model.api_key_env` | `OPENAI_API_KEY` | Environment variable holding the API key |
 | `model.domain_list` | `[Books, Video_Games, Movies_and_TV]` | Ordered cross-domain list (must align with `dataset.domain_list`) |
-| `model.use_intermediate_node` / `prompt_strategy` | `true` / `"B"` | Include private domain memory and select eval prompt (`B`, `B+H`, or `B+R`) |
-| `model.candidate_num` / `has_gt` / `match_rule` | `10` / `true` / `fuzzy` | Per-domain candidate count, ground-truth injection, and parser (`fuzzy` or `exact`) |
-| `model.use_group_memory` / `embedding_model` / `embedding_dim` | `false` / `text-embedding-3-large` / `128` | Toggle group shared memory and user-tag embedding settings |
-| `model.group_n_cluster` / `group_num_groups` / `group_mem_length` | `384` / `10` / `5` | K-Means clustering and shared memory sizing |
-| `model.record_path` / `save_agent_state` / `load_agent_state_path` / `group_state_path` | `outputs/agentcfpp_records` / `true` / `""` / `""` | Persistence paths for agent memories and group memory states |
+| `model.use_intermediate_node` | `true` | Whether to include private domain-specific memory nodes |
+| `model.prompt_strategy` | `"B"` | Evaluation prompt template (`B`, `B+H`, or `B+R`) |
+| `model.candidate_num` | `10` | Number of candidates evaluated per domain |
+| `model.has_gt` | `true` | Whether to force-inject the ground-truth item into the candidate pool |
+| `model.match_rule` | `fuzzy` | Response matching parser (`fuzzy` or `exact`) |
+| `model.use_group_memory` | `false` | Whether to enable shared group memory across clustered users |
+| `model.embedding_model` | `text-embedding-3-large` | Embedding model used to encode user tags for group clustering |
+| `model.embedding_dim` | `128` | Output dimensionality for user-tag embeddings |
+| `model.group_n_cluster` | `384` | Number of K-Means clusters for grouping users |
+| `model.group_num_groups` | `10` | Number of user groups assigned to shared memory |
+| `model.group_mem_length` | `5` | Maximum number of entries stored per shared group memory |
+| `model.record_path` | `outputs/agentcfpp_records` | Directory for saving interaction records and agent memories |
+| `model.save_agent_state` | `true` | Whether to persist agent memory states after execution |
+| `model.load_agent_state_path` | `""` | Path to a saved agent-memory checkpoint to load |
+| `model.group_state_path` | `""` | Path to save or reload shared group memory states |
 
 ---
 

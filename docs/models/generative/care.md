@@ -65,14 +65,22 @@ Full schema: [`configs/model/care.yaml`](../../../configs/model/care.yaml) and [
 | Key | Default (YAML) | Description |
 |---|---|---|
 | `model.sid_file` | `""` *(required)* | Path to SID JSON keyed by 0-based RecBole item IDs (int or textual token lists) |
-| `model.backbone` / `base_model` | `qwen2` / `"Qwen/Qwen2.5-0.5B"` | Backbone type (`qwen2` or `tiger` T5 encoder-decoder) and pretrained Qwen2/Qwen2.5 checkpoint |
-| `model.query_list` / `progressive_list` | `[1, 1, 1, 1]` / `[true, true, true, true]` | Learnable latent query token count and progressive visibility flag per SID code stage (must match SID length) |
-| `model.progressive_attn` / `attention_strategy` | `true` / `hard` | Enable cascaded hard progressive attention mask (only `hard` is supported) |
+| `model.backbone` | `qwen2` | Backbone type (`qwen2` or `tiger` T5 encoder-decoder) |
+| `model.base_model` | `"Qwen/Qwen2.5-0.5B"` | Pretrained Qwen2/Qwen2.5 checkpoint path or HF Hub ID (used when `backbone=qwen2`) |
+| `model.query_list` | `[1, 1, 1, 1]` | Number of learnable latent query tokens per SID code stage (must match SID length) |
+| `model.progressive_list` | `[true, true, true, true]` | Progressive visibility flag per SID code stage (must match SID length) |
+| `model.progressive_attn` | `true` | Whether to enable the cascaded progressive attention mask |
+| `model.attention_strategy` | `hard` | Progressive attention masking strategy (only `hard` is supported) |
 | `model.query_div_scale` | `0.3` | Weight for latent query diversity regularization loss |
-| `model.num_beams` / `max_new_token` / `filter_items` | `20` / `10` / `true` | Constrained beam-search parameters and catalog filtering |
-| `trainer.batch_size` / `eval_batch_size` | `256` / `8` | Separate training batch size and beam-search generation batch size |
-| `trainer.monitor` / `save_and_eval_strategy` | `eval_loss` / `epoch` | Monitors validation LM loss for early stopping/best checkpoint; retrieval metrics run on `test` |
-| `trainer.mixed_precision` / `model.torch_dtype` | `bf16` / `float32` | Accelerate mixed precision (`bf16` recommended with `float32` master weights) |
+| `model.num_beams` | `20` | Constrained beam-search width |
+| `model.max_new_token` | `10` | Maximum number of tokens generated per constrained beam-search step |
+| `model.filter_items` | `true` | Whether to filter beam-search outputs to valid catalog SIDs |
+| `model.torch_dtype` | `float32` | Model master weight dtype (`float32` recommended alongside `trainer.mixed_precision=bf16`) |
+| `trainer.batch_size` | `256` | Training batch size |
+| `trainer.eval_batch_size` | `8` | Beam-search generation batch size during evaluation |
+| `trainer.monitor` | `eval_loss` | Validation metric monitored for early stopping and best checkpoint (retrieval metrics run on `test`) |
+| `trainer.save_and_eval_strategy` | `epoch` | Checkpoint save and validation evaluation schedule (`epoch` or `steps`) |
+| `trainer.mixed_precision` | `bf16` | Accelerate mixed precision mode (`bf16` recommended with `float32` master weights) |
 
 ---
 

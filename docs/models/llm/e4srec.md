@@ -72,14 +72,23 @@ Full schema: [`configs/model/e4srec.yaml`](../../../configs/model/e4srec.yaml) a
 
 | Key | Default (YAML) | Description |
 |---|---|---|
-| `model.base_model` / `torch_dtype` | `"Qwen/Qwen2.5-1.5B"` / `bfloat16` | Pretrained causal LM path/ID and weight dtype |
-| `model.device_map` / `load_in_8bit` / `load_in_4bit` | `auto` / `false` / `false` | Device placement and optional bitsandbytes quantization |
+| `model.base_model` | `"Qwen/Qwen2.5-1.5B"` | Pretrained causal LM local path or HF Hub ID |
+| `model.torch_dtype` | `bfloat16` | Model weight dtype |
+| `model.device_map` | `auto` | HuggingFace device placement strategy |
+| `model.load_in_8bit` | `false` | Whether to load the LLM with bitsandbytes 8-bit quantization |
+| `model.load_in_4bit` | `false` | Whether to load the LLM with bitsandbytes 4-bit quantization |
 | `model.use_gradient_checkpointing` | `true` | Activation checkpointing to reduce LLM VRAM |
-| `model.lora_r` / `lora_alpha` / `lora_target_modules` | `16` / `16` / `[gate_proj, down_proj, up_proj]` | LoRA adapter settings |
-| `model.item_embed_path` / `item_embed_dim` | `""` / `64` | Optional pretrained `.pkl` item embeddings (`[num_items, item_embed_dim]`) |
+| `model.lora_r` | `16` | LoRA rank |
+| `model.lora_alpha` | `16` | LoRA scaling factor |
+| `model.lora_target_modules` | `[gate_proj, down_proj, up_proj]` | Linear modules targeted by LoRA adapters |
+| `model.item_embed_path` | `""` | Optional path to pretrained `.pkl` item embeddings (`[num_items, item_embed_dim]`) |
+| `model.item_embed_dim` | `64` | Dimension of item collaborative embeddings |
 | `model.history_max_length` | `20` | Maximum recent history items injected into the prompt |
-| `model.pipeline_stage` / `checkpoint_path` | `training` / `""` | Switch between `training` and `evaluation` |
-| `trainer.batch_size` / `max_epochs` / `optimizer.kwargs.lr` | `8` / `10` / `3e-4` | Training schedule (`mixed_precision=bf16`, `eval.exclude_history=false`) |
+| `model.pipeline_stage` | `training` | Execution stage: `training` or `evaluation` |
+| `model.checkpoint_path` | `""` | Saved checkpoint path loaded when `pipeline_stage=evaluation` |
+| `trainer.batch_size` | `8` | Training batch size (`mixed_precision=bf16`, `eval.exclude_history=false`) |
+| `trainer.max_epochs` | `10` | Maximum training epochs |
+| `trainer.optimizer.kwargs.lr` | `3e-4` | Optimizer learning rate |
 
 ---
 

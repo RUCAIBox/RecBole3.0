@@ -59,11 +59,19 @@ Full schema: [`configs/model/lsrm.yaml`](../../../configs/model/lsrm.yaml) and [
 | Key | Default (YAML) | Description |
 |---|---|---|
 | `model.history_max_length` | `20` | Maximum recent history length (already aligned with README benchmarks) |
-| `model.n_embd` / `n_layer` / `n_head` / `n_inner` | `64` / `2` / `2` / `256` | GPT-2 hidden width, layer depth, attention heads, and FFN dimension |
+| `model.n_embd` | `64` | GPT-2 hidden embedding width |
+| `model.n_layer` | `2` | Number of GPT-2 transformer layers |
+| `model.n_head` | `2` | Number of attention heads per layer |
+| `model.n_inner` | `256` | Feed-forward inner projection dimension |
 | `model.activation_function` | `gelu_new` | GPT-2 FFN activation function |
-| `model.resid_pdrop` / `embd_pdrop` / `attn_pdrop` | `0.5` / `0.0` / `0.5` | Residual, embedding, and attention dropout rates |
-| `trainer.batch_size` / `max_epochs` / `optimizer.kwargs.lr` | `2048` / `100` / `0.001` | `AdamW` training settings with `ndcg@10` early stopping (`patience=10`) |
-| `trainer.eval.protocol` / `exclude_history` | `full` / `false` | Full-sort evaluation matching the root [README](../../../README.md) benchmark table |
+| `model.resid_pdrop` | `0.5` | Residual connection dropout rate |
+| `model.embd_pdrop` | `0.0` | Embedding layer dropout rate |
+| `model.attn_pdrop` | `0.5` | Attention weight dropout rate |
+| `trainer.batch_size` | `2048` | Training batch size |
+| `trainer.max_epochs` | `100` | Maximum training epochs (with `ndcg@10` early stopping, `patience=10`) |
+| `trainer.optimizer.kwargs.lr` | `0.001` | `AdamW` learning rate |
+| `trainer.eval.protocol` | `full` | Evaluation protocol (full-sort ranking matching the root [README](../../../README.md)) |
+| `trainer.eval.exclude_history` | `false` | Whether to mask seen history items during evaluation |
 
 ---
 

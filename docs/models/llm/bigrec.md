@@ -85,18 +85,33 @@ Full schema: [`configs/model/bigrec.yaml`](../../../configs/model/bigrec.yaml) a
 | Key | Default (YAML) | Description |
 |---|---|---|
 | `model.llm_path` | `"meta-llama/Llama-3.1-8B-Instruct"` | Local path or HF Hub ID of the base CausalLM |
-| `model.device_id` / `pipeline_parallel` | `0` / `false` | Training/embedding GPU index (ignored under `torchrun`); enable `pipeline_parallel=true` to shard across `pipeline_parallel_gpus` |
-| `model.torch_dtype` / `attn_implementation` | `float16` / `sdpa` | Weight dtype (`float16`/`bfloat16`) and attention backend (`sdpa`, `eager`, or `flash_attention_2`) |
-| `model.use_lora`, `lora_r`, `lora_alpha` | `true`, `8`, `16` | LoRA adapter configuration (`lora_target_modules: [q_proj, v_proj]`) |
+| `model.device_id` | `0` | Training/embedding GPU index (ignored under `torchrun`) |
+| `model.pipeline_parallel` | `false` | Enable pipeline parallelism to shard the LLM across `pipeline_parallel_gpus` |
+| `model.torch_dtype` | `float16` | Model weight dtype (`float16` or `bfloat16`) |
+| `model.attn_implementation` | `sdpa` | Attention backend (`sdpa`, `eager`, or `flash_attention_2`) |
+| `model.use_lora` | `true` | Whether to enable LoRA adapters (`lora_target_modules: [q_proj, v_proj]`) |
+| `model.lora_r` | `8` | LoRA rank |
+| `model.lora_alpha` | `16` | LoRA scaling factor |
 | `model.train_on_inputs` | `true` | `true` computes full-sequence SFT loss (official default); `false` masks prompt tokens with `-100` |
-| `model.sample_num` / `max_steps` | `-1` / `-1` | Random training subsample size (`-1` = full split) and optional hard step cap |
-| `model.history_max_length` / `domain` | `20` / `product` | History window in prompt and prompt wording (`product`, `movie`, `item`) |
+| `model.sample_num` | `-1` | Random training subsample size (`-1` = full split) |
+| `model.max_steps` | `-1` | Optional hard training step cap (`-1` = train for full epochs) |
+| `model.history_max_length` | `20` | Maximum recent history items included in the prompt |
+| `model.domain` | `product` | Prompt domain wording (`product`, `movie`, or `item`) |
 | `model.embedding_use_base_model` | `true` | Extract item & oracle embeddings with the base LLM (no LoRA) so both share one vector space |
-| `model.embedding_cache_dir` / `refresh_embedding_cache` | `outputs/bigrec/embeddings` / `false` | Disk cache (`<dataset>_<split>_item_embs.pt`) for catalog embeddings |
-| `model.grounding_mode` / `grounding_gamma` / `grounding_gamma_search` | `none` / `1.0` / `false` | Eq. 3 reweighting (`none`, `popularity`, `cf`, `popularity+cf`); search uses the 199-value grid on validation |
-| `model.eval_protocol` / `exclude_history` / `eval_user_num` | `full` / `false` / `5000` | Evaluation protocol, history masking, and eval user cap (`-1` = all users) |
-| `model.vllm_conda_env`, `vllm_device_id`, `vllm_tensor_parallel_size`, `vllm_gpu_memory_utilization` | `""`, `0`, `1`, `0.85` | Offline vLLM subprocess settings for Phase 1 beam search (`num_beams: 4`) |
-| `model.pipeline_stage` / `checkpoint_path` | `training` / `null` | `training` (fit + eval) or `evaluation` (eval saved checkpoint) |
+| `model.embedding_cache_dir` | `outputs/bigrec/embeddings` | Disk cache directory (`<dataset>_<split>_item_embs.pt`) for catalog embeddings |
+| `model.refresh_embedding_cache` | `false` | Whether to recompute and overwrite cached catalog embeddings |
+| `model.grounding_mode` | `none` | Eq. 3 grounding reweighting mode (`none`, `popularity`, `cf`, or `popularity+cf`) |
+| `model.grounding_gamma` | `1.0` | Grounding reweighting strength $\gamma$ |
+| `model.grounding_gamma_search` | `false` | Whether to run the 199-value validation grid search for `grounding_gamma` |
+| `model.eval_protocol` | `full` | Evaluation protocol (`full` or `sampled`) |
+| `model.exclude_history` | `false` | Whether to mask seen history items during evaluation |
+| `model.eval_user_num` | `5000` | Maximum number of evaluated users (`-1` = all users) |
+| `model.vllm_conda_env` | `""` | Optional conda environment name for running offline vLLM beam search (`num_beams: 4`) |
+| `model.vllm_device_id` | `0` | GPU index assigned to the offline vLLM subprocess |
+| `model.vllm_tensor_parallel_size` | `1` | Tensor parallel size for offline vLLM generation |
+| `model.vllm_gpu_memory_utilization` | `0.85` | Fraction of GPU memory allocated to the vLLM engine |
+| `model.pipeline_stage` | `training` | Execution stage: `training` (fit + eval) or `evaluation` (eval saved checkpoint) |
+| `model.checkpoint_path` | `null` | Saved checkpoint path loaded when `pipeline_stage=evaluation` |
 
 ---
 

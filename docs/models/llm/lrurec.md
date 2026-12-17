@@ -54,12 +54,19 @@ Full schema: [`configs/model/lrurec.yaml`](../../../configs/model/lrurec.yaml) a
 | Key | Default (YAML) | Description |
 |---|---|---|
 | `model.history_max_length` | `20` | Max sequence length (set `200` for upstream ML-100K reproduction) |
-| `model.hidden_size` / `num_blocks` | `64` / `2` | Embedding/LRU width and number of LRU + FFN blocks |
-| `model.dropout` / `attention_dropout` | `0.4` / `0.4` | Embedding/FFN dropout and LRU projection dropout |
-| `model.r_min` / `r_max` | `0.8` / `0.99` | Initial LRU eigenvalue radius bounds controlling memory decay |
+| `model.hidden_size` | `64` | Item embedding and LRU hidden width |
+| `model.num_blocks` | `2` | Number of stacked LRU + FFN blocks |
+| `model.dropout` | `0.4` | Embedding and FFN dropout rate |
+| `model.attention_dropout` | `0.4` | LRU projection dropout rate |
+| `model.r_min` | `0.8` | Minimum initial LRU eigenvalue radius controlling memory decay |
+| `model.r_max` | `0.99` | Maximum initial LRU eigenvalue radius controlling memory decay |
 | `model.sliding_window_size` | `1.0` | Training sliding-window stride as a fraction of `history_max_length` |
-| `trainer.batch_size` / `max_epochs` / `validation_interval_steps` | `16` / `500` / `500` | Training loop settings (`AdamW`, `lr=0.001`, `max_grad_norm=5.0`) |
-| `trainer.candidate_filename` / `candidate_topk` / `save_full_score_matrix` | `retrieved.pkl` / `20` / `false` | Candidate artifact written under `runtime.output_dir` for `llamarec` |
+| `trainer.batch_size` | `16` | Training batch size (`AdamW`, `lr=0.001`, `max_grad_norm=5.0`) |
+| `trainer.max_epochs` | `500` | Maximum training epochs |
+| `trainer.validation_interval_steps` | `500` | Number of training steps between validation checks |
+| `trainer.candidate_filename` | `retrieved.pkl` | Candidate artifact filename written under `runtime.output_dir` for `llamarec` |
+| `trainer.candidate_topk` | `20` | Number of top candidates exported per user in `retrieved.pkl` |
+| `trainer.save_full_score_matrix` | `false` | Whether to also save the full catalog score matrix alongside top-K candidates |
 | `trainer.eval.exclude_history` | `false` | Aligned with the root [README](../../../README.md) benchmark table |
 
 ---

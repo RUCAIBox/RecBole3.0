@@ -80,14 +80,25 @@ Full schema: [`configs/model/minionerec.yaml`](../../../configs/model/minionerec
 
 | Key | Default (YAML) | Description |
 |---|---|---|
-| `model.sid_file` / `sid_file_item_id_space` | `""` / `recbole` | MiniOneRec SID JSON path and key ID space (`recbole` 0-based or `raw`) |
-| `model.model_name_or_path` / `model_checkpoint_path` | `"Qwen/Qwen2.5-1.5B"` / `null` | Base LLM and checkpoint loaded by `grpo` / `evaluation` |
+| `model.sid_file` | `""` | Path to MiniOneRec SID JSON file |
+| `model.sid_file_item_id_space` | `recbole` | Key ID space of `sid_file` (`recbole` 0-based or `raw`) |
+| `model.model_name_or_path` | `"Qwen/Qwen2.5-1.5B"` | Base causal LLM path or HF Hub ID |
+| `model.model_checkpoint_path` | `null` | Checkpoint loaded when `pipeline_stage` is `grpo` or `evaluation` |
 | `model.pipeline_stage` | `sft` | Execution stage: `sft`, `grpo`, or `evaluation` |
-| `model.add_item_alignment_tasks` / `add_fusion_seqrec_task` | `true` / `true` | Enable auxiliary title↔SID alignment and SID-to-title SFT tasks |
-| `model.train_batch_size` / `num_train_epochs` / `learning_rate` | `16` / `10` / `3e-4` | SFT training hyperparameters (`bf16=true`, `early_stopping_patience=3`) |
-| `model.rl_reward_type` / `rl_num_generations` / `rl_beta` | `ranking` / `16` / `1e-3` | GRPO reward (`rule`, `ranking`, `ranking_only`), rollouts per prompt, and KL weight |
-| `model.rl_learning_rate` / `rl_num_train_epochs` / `rl_sync_ref_model` | `1e-5` / `2` / `true` | GRPO optimization settings (set `rl_sync_ref_model=false` if TRL/FSDP symbols conflict) |
-| `model.num_beams` / `exclude_history` / `topk` | `50` / `false` / `[5, 10, 20]` | Constrained decoding width, history exclusion flag, and reported cutoffs |
+| `model.add_item_alignment_tasks` | `true` | Whether to include auxiliary title-to-SID and SID-to-title alignment tasks in SFT |
+| `model.add_fusion_seqrec_task` | `true` | Whether to include the auxiliary SID-to-title fusion sequential recommendation task in SFT |
+| `model.train_batch_size` | `16` | SFT training batch size (`bf16=true`, `early_stopping_patience=3`) |
+| `model.num_train_epochs` | `10` | Number of SFT training epochs |
+| `model.learning_rate` | `3e-4` | SFT learning rate |
+| `model.rl_reward_type` | `ranking` | GRPO reward formulation (`rule`, `ranking`, or `ranking_only`) |
+| `model.rl_num_generations` | `16` | Number of sampled GRPO rollouts per prompt |
+| `model.rl_beta` | `1e-3` | GRPO KL divergence penalty weight |
+| `model.rl_learning_rate` | `1e-5` | GRPO learning rate |
+| `model.rl_num_train_epochs` | `2` | Number of GRPO training epochs |
+| `model.rl_sync_ref_model` | `true` | Whether to periodically synchronize the GRPO reference model (set `false` if TRL/FSDP symbols conflict) |
+| `model.num_beams` | `50` | Constrained decoding beam width |
+| `model.exclude_history` | `false` | Whether to mask seen history items during evaluation |
+| `model.topk` | `[5, 10, 20]` | Reported Top-K ranking cutoffs |
 
 ---
 

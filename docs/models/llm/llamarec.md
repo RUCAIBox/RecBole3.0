@@ -80,14 +80,24 @@ Full schema: [`configs/model/llamarec.yaml`](../../../configs/model/llamarec.yam
 
 | Key | Default (YAML) | Description |
 |---|---|---|
-| `model.base_model` / `tokenizer_path` | `"Qwen/Qwen2.5-3B"` | Causal LM and tokenizer paths (`local_files_only=false` by default) |
-| `model.auto_stage1` / `retrieved_path` | `true` / `""` | Auto-run Stage-1 `lrurec` when `retrieved_path` is empty or missing |
-| `model.history_max_length` / `candidate_topk` | `20` / `20` | History titles in prompt and Stage-1 candidates (`A`–`T`) |
-| `model.load_in_4bit` / `quant_type` / `use_double_quant` | `true` / `nf4` / `true` | QLoRA 4-bit quantization settings |
-| `model.lora_r` / `lora_alpha` / `lora_target_modules` | `8` / `32` / `[q_proj, v_proj]` | LoRA adapter hyperparameters |
-| `model.negative_sample_size` / `train_on_inputs` | `19` / `false` | Training negatives per positive (`1 + 19 = 20` choices) and response-only loss |
+| `model.base_model` | `"Qwen/Qwen2.5-3B"` | Pretrained causal LM path or HF Hub ID (`local_files_only=false` by default) |
+| `model.tokenizer_path` | `"Qwen/Qwen2.5-3B"` | Tokenizer path or HF Hub ID |
+| `model.auto_stage1` | `true` | Auto-run Stage-1 `lrurec` retrieval when `retrieved_path` is empty or missing |
+| `model.retrieved_path` | `""` | Path to precomputed Stage-1 `retrieved.pkl` candidate artifact |
+| `model.history_max_length` | `20` | Maximum recent history titles included in the prompt |
+| `model.candidate_topk` | `20` | Number of Stage-1 candidates presented as choices (`A`–`T`) |
+| `model.load_in_4bit` | `true` | Whether to enable QLoRA 4-bit quantization |
+| `model.quant_type` | `nf4` | 4-bit quantization data type (`nf4` or `fp4`) |
+| `model.use_double_quant` | `true` | Whether to enable nested double quantization for 4-bit weights |
+| `model.lora_r` | `8` | LoRA rank |
+| `model.lora_alpha` | `32` | LoRA scaling factor |
+| `model.lora_target_modules` | `[q_proj, v_proj]` | Linear modules targeted by LoRA adapters |
+| `model.negative_sample_size` | `19` | Training negatives sampled per positive (`1 + 19 = 20` choices) |
+| `model.train_on_inputs` | `false` | Whether to include prompt tokens in SFT loss (`false` computes response-only loss) |
 | `trainer.run_mode` | `training` | Execution mode: `training`, `sanity` (tiny smoke check), `evaluation`, or `trace` |
-| `trainer.batch_size` / `micro_batch_size` / `learning_rate` | `8` / `1` / `1e-4` | Effective batch size, per-step micro-batch, and `paged_adamw_32bit` LR |
+| `trainer.batch_size` | `8` | Effective global training batch size |
+| `trainer.micro_batch_size` | `1` | Per-step micro-batch size for gradient accumulation |
+| `trainer.learning_rate` | `0.0001` | Learning rate for `paged_adamw_32bit` |
 
 ---
 

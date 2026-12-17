@@ -62,11 +62,19 @@ Full schema: [`configs/model/tiger.yaml`](../../../configs/model/tiger.yaml) and
 | Key | Default (YAML) | Description |
 |---|---|---|
 | `model.sid_file` | `""` *(required)* | Path to `item_sids.json` keyed by 0-based RecBole item IDs |
-| `model.history_max_length` / `n_user_tokens` | `20` / `1` | Recent history window and user-ID hash bucket count |
-| `model.num_beams` / `eval_topk` | `50` / `[5, 10]` | T5 beam-search width (must be `>= max(eval_topk)`) and evaluation cutoffs |
-| `model.num_layers` / `num_decoder_layers` | `4` / `4` | T5 encoder and decoder depth |
-| `model.d_model` / `d_ff` / `num_heads` / `d_kv` | `128` / `1024` / `6` / `64` | T5 hidden size, FFN size, attention heads, and per-head dimension |
-| `trainer.batch_size` / `max_epochs` / `optimizer.kwargs.lr` | `256` / `150` / `0.003` | Standard `Trainer` optimization settings (`AdamW`, `weight_decay=0.05`) |
+| `model.history_max_length` | `20` | Maximum recent history items included in the sequence |
+| `model.n_user_tokens` | `1` | Number of user-ID hash token buckets |
+| `model.num_beams` | `50` | T5 beam-search width (must be `>= max(eval_topk)`) |
+| `model.eval_topk` | `[5, 10]` | Top-K ranking cutoffs evaluated during decoding |
+| `model.num_layers` | `4` | Number of T5 encoder layers |
+| `model.num_decoder_layers` | `4` | Number of T5 decoder layers |
+| `model.d_model` | `128` | T5 hidden model dimension |
+| `model.d_ff` | `1024` | T5 feed-forward inner dimension |
+| `model.num_heads` | `6` | Number of attention heads per layer |
+| `model.d_kv` | `64` | Per-head key/value projection dimension |
+| `trainer.batch_size` | `256` | Training batch size |
+| `trainer.max_epochs` | `150` | Maximum training epochs |
+| `trainer.optimizer.kwargs.lr` | `0.003` | `AdamW` learning rate (`weight_decay=0.05`) |
 | `trainer.eval.exclude_history` | `false` | Aligned with the root [README](../../../README.md) benchmark table (set `true` to mask seen items) |
 
 ---

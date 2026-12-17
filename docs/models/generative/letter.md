@@ -61,13 +61,21 @@ Full schema: [`configs/model/letter.yaml`](../../../configs/model/letter.yaml) a
 | Key | Default (YAML) | Description |
 |---|---|---|
 | `model.layers` | `[2048, 1024, 512, 256, 128, 64]` | Encoder/decoder MLP hidden dimensions |
-| `model.codebook_num` / `codebook_size` / `codebook_dim` | `4` / `[256,256,256,256]` / `32` | Number of levels, per-level codebook sizes, and code dimension |
-| `model.cf_emb_file` / `cf_loss_weight` | `cf_embeddings.pt` / `0.01` | Collaborative embedding `.pt` path (relative to `dataset.data_dir`) and alignment loss weight |
+| `model.codebook_num` | `4` | Number of residual quantization levels |
+| `model.codebook_size` | `[256, 256, 256, 256]` | Per-level codebook sizes |
+| `model.codebook_dim` | `32` | Embedding dimension of each codebook vector |
+| `model.cf_emb_file` | `cf_embeddings.pt` | Collaborative embedding `.pt` path (resolved relative to `dataset.data_dir`) |
+| `model.cf_loss_weight` | `0.01` | Collaborative embedding alignment loss weight |
 | `model.diversity_loss_weight` | `0.0001` | Code assignment diversity regularization weight |
-| `model.sk_epsilons` / `sk_iters` | `[0.0, 0.0, 0.0, 0.003]` / `50` | Per-level Sinkhorn epsilon (`0.0` disables Sinkhorn on that level) and iterations |
-| `model.sem_emb_file` / `sent_emb_model` | `sentence_t5.npy` / `sentence-transformers/sentence-t5-base` | Cached semantic embeddings and fallback text encoder |
-| `model.sid_collision_handling` / `sid_output_file` | `sinkhorn` / `item_sids.json` | Collision resolution (`sinkhorn` or `extend`) and output filename |
-| `trainer.max_epochs` / `eval_steps` / `monitor` | `20000` / `2000` / `recon_loss` | Training schedule (aligned to upstream LETTER defaults) |
+| `model.sk_epsilons` | `[0.0, 0.0, 0.0, 0.003]` | Per-level Sinkhorn epsilon (`0.0` disables Sinkhorn on that level) |
+| `model.sk_iters` | `50` | Number of Sinkhorn-Knopp optimal-transport iterations |
+| `model.sem_emb_file` | `sentence_t5.npy` | Cached item semantic embeddings filename |
+| `model.sent_emb_model` | `sentence-transformers/sentence-t5-base` | Fallback SentenceTransformer encoder when `sem_emb_file` is missing |
+| `model.sid_collision_handling` | `sinkhorn` | Collision resolution strategy (`sinkhorn` or `extend`) |
+| `model.sid_output_file` | `item_sids.json` | Exported SID JSON filename under `runtime.output_dir` |
+| `trainer.max_epochs` | `20000` | Maximum training epochs (aligned to upstream LETTER defaults) |
+| `trainer.eval_steps` | `2000` | Validation evaluation interval in epochs |
+| `trainer.monitor` | `recon_loss` | Monitored validation metric for checkpoint selection |
 
 ---
 

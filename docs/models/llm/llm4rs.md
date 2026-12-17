@@ -74,12 +74,22 @@ Full schema: [`configs/model/llm4rs.yaml`](../../../configs/model/llm4rs.yaml) a
 | Key | Default (YAML) | Description |
 |---|---|---|
 | `model.ranking_policy` | `list` | Ranking paradigm: `point`, `pair`, or `list` |
-| `model.domain` / `no_instruction` | `agnostic` / `false` | Domain wording (`Movie`, `Music`, `Book`, `News`, `agnostic`) and instruction toggle |
-| `model.history_max_length` / `candidate_num` | `5` / `5` | Recent history items shown and candidates evaluated per request (max 26 for letter choices) |
-| `model.example_num` / `example_pool_size` / `begin_index` | `1` / `5` / `5` | Few-shot demonstration count and leading pool slice (`end_index` caps eval rows) |
-| `model.candidate_source` / `selected_user_count` | `random` / `-1` | Candidate source (`random`, `prepared`, `bm25`, or retrieval backbone) and user cap |
-| `model.backend` / `api_base_url` / `api_model_name` | `openai` / `https://api.openai.com/v1/chat/completions` / `gpt-4o-mini` | `identity` (offline) or `openai` chat-completions endpoint |
-| `model.temperature` / `max_output_tokens` / `async_dispatch` / `api_batch` | `0.0` / `10` / `false` / `1` | Decoding controls and async request batching |
+| `model.domain` | `agnostic` | Domain wording (`Movie`, `Music`, `Book`, `News`, or `agnostic`) |
+| `model.no_instruction` | `false` | Whether to omit the task instruction header from prompts |
+| `model.history_max_length` | `5` | Number of recent history items shown in the prompt |
+| `model.candidate_num` | `5` | Number of candidates evaluated per request (max 26 for letter choices) |
+| `model.example_num` | `1` | Number of few-shot demonstrations included per prompt |
+| `model.example_pool_size` | `5` | Number of leading interactions reserved as the few-shot demonstration pool |
+| `model.begin_index` | `5` | Start index of evaluated rows after the example pool (`end_index` caps eval rows) |
+| `model.candidate_source` | `random` | Candidate generator (`random`, `prepared`, `bm25`, or any registered retrieval backbone) |
+| `model.selected_user_count` | `-1` | Maximum number of evaluated users (`-1` = all users) |
+| `model.backend` | `openai` | Execution backend: `identity` (offline) or `openai` (OpenAI-compatible chat completions) |
+| `model.api_base_url` | `https://api.openai.com/v1/chat/completions` | Chat-completions endpoint URL |
+| `model.api_model_name` | `gpt-4o-mini` | Chat model name sent to the API endpoint |
+| `model.temperature` | `0.0` | Sampling temperature for API completions |
+| `model.max_output_tokens` | `10` | Maximum tokens generated per API completion |
+| `model.async_dispatch` | `false` | Whether to dispatch API requests concurrently |
+| `model.api_batch` | `1` | Concurrency batch size when `async_dispatch=true` |
 | `model.api_response_cache_path` | `outputs/candidate_cache/llm4rs_api_responses.jsonl` | Disk JSONL cache reusing identical prompt responses |
 
 ---
