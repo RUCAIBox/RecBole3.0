@@ -90,7 +90,7 @@ Full schema: [`configs/model/lcrec.yaml`](../../../configs/model/lcrec.yaml) and
 | `model.max_source_length` | `1024` | Maximum tokenized prompt length |
 | `model.train_batch_size` | `16` | Per-device training batch size for HF `Trainer` (`deepspeed` also supported) |
 | `model.num_train_epochs` | `4` | Number of SFT training epochs |
-| `model.learning_rate` | `2e-5` | Optimizer learning rate |
+| `model.learning_rate` | `2e-5` | Optimizer learning rate. For LoRA fine-tuning, try `1e-4`, `2e-4`, or `3e-4`. |
 | `model.num_beams` | `20` | Constrained beam-search width |
 | `model.test_prompt_ids` | `"0,1"` | Prompt template IDs evaluated at test time (`"all"` or comma-separated indices) |
 | `model.topk` | `[5, 10, 20]` | Reported Top-K ranking cutoffs |
