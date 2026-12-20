@@ -233,6 +233,11 @@ class VectorQuantizer(nn.Module):
         self.embedding.weight.data.copy_(kmeans(data, self.n_e, self.kmeans_iters))
         self.initted = True
 
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+        if prefix + "embedding.weight" in state_dict:
+            self.initted = True
+
     @staticmethod
     def center_distance_for_constraint(distances: torch.Tensor) -> torch.Tensor:
         max_distance = distances.max()
@@ -327,8 +332,16 @@ class EMAVectorQuantizer(VectorQuantizer):
         return self.embedding
 
     def init_emb(self, data: torch.Tensor) -> None:
-        self.embedding.data.copy_(kmeans(data, self.n_e, self.kmeans_iters))
+        centers = kmeans(data, self.n_e, self.kmeans_iters)
+        self.embedding.data.copy_(centers)
+        self.embedding_avg.data.copy_(centers)
+        self.cluster_size.data.fill_(1.0)
         self.initted = True
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+        if prefix + "embedding" in state_dict:
+            self.initted = True
 
     def _tile(self, x: torch.Tensor) -> torch.Tensor:
         num_samples, dim = x.shape
