@@ -815,6 +815,61 @@ def test_etegrec_pretrain_rqvae_kmeans_init_and_cos_loss() -> None:
     assert sim_after > sim_before
 
 
+def test_etegrec_pretrain_rqvae_ema_kmeans_init_and_checkpoint_restore() -> None:
+    from recbole3.model.etegrec.pretrain_rqvae import EMAVectorQuantizer, VectorQuantizer
+
+    torch.manual_seed(0)
+    data = torch.randn(32, 8) + 100.0
+
+    # EMAVectorQuantizer.init_emb should initialize embedding_avg alongside embedding
+    # so the first EMA update does not overwrite K-Means centroids with random noise.
+    ema_cfg = ETEGRecRQVAEPretrainConfig(
+        num_emb_list=(4,),
+        e_dim=8,
+        vq_type="ema",
+        kmeans_init=True,
+        kmeans_iters=10,
+        sk_epsilons=(0.0,),
+        moving_avg_decay=0.99,
+    )
+    ema = EMAVectorQuantizer(ema_cfg, n_e=4, sk_epsilon=0.0)
+    ema.train()
+    _ = ema(data)
+    assert ema.initted is True
+    assert ema.embedding.mean().item() > 90.0
+
+    # Restoring a saved checkpoint must mark kmeans_init quantizers as initialized
+    # so resuming training does not overwrite the loaded codebook.
+    ema_saved = {k: v.clone() for k, v in ema.state_dict().items()}
+    ema_restored = EMAVectorQuantizer(ema_cfg, n_e=4, sk_epsilon=0.0)
+    ema_restored.load_state_dict(ema_saved)
+    assert ema_restored.initted is True
+    ema_restored.init_emb = lambda _data: (_ for _ in ()).throw(  # type: ignore[method-assign]
+        AssertionError("init_emb must not run after load_state_dict")
+    )
+    ema_restored.train()
+    _ = ema_restored(torch.randn(32, 8) - 50.0)
+
+    vq_cfg = ETEGRecRQVAEPretrainConfig(
+        num_emb_list=(4,),
+        e_dim=8,
+        vq_type="vq",
+        kmeans_init=True,
+        kmeans_iters=10,
+        sk_epsilons=(0.0,),
+    )
+    vq = VectorQuantizer(vq_cfg, n_e=4, sk_epsilon=0.0)
+    vq.train()
+    _ = vq(data)
+    vq_saved = {k: v.clone() for k, v in vq.state_dict().items()}
+    vq_restored = VectorQuantizer(vq_cfg, n_e=4, sk_epsilon=0.0)
+    vq_restored.load_state_dict(vq_saved)
+    assert vq_restored.initted is True
+    vq_restored.train()
+    _ = vq_restored(torch.randn(32, 8) - 50.0)
+    assert torch.allclose(vq_restored.embedding.weight, vq_saved["embedding.weight"])
+
+
 def test_etegrec_pretrain_rqvae_checkpoint_loads_into_main_model(tmp_path: Path) -> None:
     _require_transformers()
     pretrain_model = ETEGRecPretrainRQVAE(
